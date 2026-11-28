@@ -60,6 +60,12 @@ assert get(B, clave_todos) == 404                          # "*"
 assert get(A, "fh_inventada") == 401                       # clave desconocida
 assert client.get("/salud", headers={"X-API-Key": "fh_inventada"}).status_code == 200  # /salud sin RUC: abierto
 
+# 3b. El mismo valor como Authorization: Bearer (así lo manda fuelhub-facturador).
+def get_bearer(ruc, clave):
+    c = client.get(f"/empresas/{ruc}/rechazos", headers={"Authorization": f"Bearer {clave}"}).status_code
+    return c if c in (401, 403) else 404
+assert get_bearer(A, clave_a) == 404 and get_bearer(B, clave_a) == 403 and get_bearer(A, "fh_mala") == 401
+
 # 4. Corte progresivo por empresa: solo A exige clave.
 datos = yaml.safe_load(open(RUTA, encoding="utf-8")); datos["exigir_rucs"] = [A]; escribir(datos)
 assert get(A) == 401 and get(B) == 404

@@ -2,7 +2,7 @@
 API keys con alcance por RUC.
 
 Cada cliente (fuelhub-facturador, el gimnasio, …) recibe una clave que solo sirve para los
-RUC que se le asignaron. Se envía en el encabezado `X-API-Key`.
+RUC que se le asignaron. Se envía en el encabezado `X-API-Key` (o como `Authorization: Bearer <clave>`).
 
 MIGRACIÓN PROGRESIVA: estamos en producción y los servicios aún no mandan clave, así que el
 modo por defecto es permisivo:
@@ -95,6 +95,11 @@ def _ip(request: Request) -> str:
 
 async def autorizar(request: Request, clave: str | None = Depends(_cabecera)) -> None:
     """Dependencia global. Rutas sin {ruc} (p. ej. /salud) quedan abiertas."""
+    if not clave:
+        # fuelhub-facturador manda FACTURADOR_API_KEY como "Authorization: Bearer <clave>".
+        autorizacion = request.headers.get("authorization", "")
+        if autorizacion[:7].lower() == "bearer ":
+            clave = autorizacion[7:].strip() or None
     ruc = request.path_params.get("ruc")
     if not ruc:
         return  # /salud, /docs: no manejan datos de una empresa
