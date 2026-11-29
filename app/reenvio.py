@@ -31,7 +31,7 @@ Regla (de lo más a lo menos peligroso):
 import logging
 from datetime import datetime
 
-from . import consulta_integrada, consultas, errores, sfs_cliente
+from . import consulta_integrada, consultas, errores, historico, sfs_cliente
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,13 @@ def preparar(empresa, ruc: str, tipo: str, numero: str,
              fecha_emision: datetime, total: float) -> tuple[str, str]:
     """(accion, detalle). detalle explica YA_EN_SUNAT e INDETERMINADO; vacío en SEGUIR."""
     previo = consultas.consultar_estado(empresa.bd_path, ruc, tipo, numero)
+    if previo is not None and previo.get("archivado"):
+        # Aceptado hace tiempo y ya pasado al histórico (app/historico.py): SFS no lo tiene
+        # en su bandeja, así que generarlo lo mandaría otra vez a SUNAT. Se descartan los
+        # archivos recién escritos en DATA para que SFS tampoco lo registre como nuevo.
+        historico.descartar_reenvio(empresa.data_dir, ruc, tipo, numero)
+        logger.warning("%s %s-%s: ya aceptado y archivado en el histórico; no se reenvía.", ruc, tipo, numero)
+        return YA_EN_SUNAT, f"aceptado, en el histórico: {previo['des_obse']}"
     if previo is not None and previo["ind_situ"] == "05" and MARCA_VENCIDO in (previo["des_obse"] or ""):
         # Anulado por vencer el plazo (app/reintentos.py): reenviarlo lo dejaría otra vez en
         # error y el reintento lo volvería a anular, en bucle mientras el emisor lo reenvíe.

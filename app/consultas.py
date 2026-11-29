@@ -17,14 +17,19 @@ from contextlib import closing
 
 from dominio.comprobante import _nombre_base
 
+from . import historico
+
 # Estados de IND_SITU en los que ya hay (o puede haber) un CDR para leer —
 # ver config.py:_NOMBRE_SITU para el catálogo completo.
 _ESTADOS_CON_CDR = {"03", "04", "11", "12"}
 
 
-def consultar_estado(bd_path: str, ruc: str, tipo: str, numero: str) -> dict | None:
+def consultar_estado(bd_path: str, ruc: str, tipo: str, numero: str,
+                     incluir_historico: bool = True) -> dict | None:
     """None si el documento no existe en la bandeja de SFS (código inválido o
-    nunca se generó)."""
+    nunca se generó). Si ya no está en DOCUMENTO pero sí en el histórico (factura/nota
+    aceptada hace tiempo, ver app/historico.py), devuelve esa fila con "archivado": True;
+    incluir_historico=False mira solo la bandeja viva."""
     if not os.path.exists(bd_path):
         return None
     with closing(sqlite3.connect(bd_path)) as conexion:
@@ -34,7 +39,7 @@ def consultar_estado(bd_path: str, ruc: str, tipo: str, numero: str) -> dict | N
             (ruc, tipo, numero),
         ).fetchone()
     if fila is None:
-        return None
+        return historico.consultar(bd_path, ruc, tipo, numero) if incluir_historico else None
     ind_situ, des_obse, fec_gene, fec_envi = fila
     return {
         "ind_situ": ind_situ or "",

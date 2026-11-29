@@ -81,7 +81,7 @@ ci.consultar_comprobante = _consulta
 
 respuesta = {"fila": ("11", "-"), "corte": False}
 envios = []
-def _sfs(base_url, ruc, tipo, numero):
+def _sfs(base_url, ruc, tipo, numero, **_):
     envios.append(numero)
     if respuesta["corte"]:
         raise sfs_cliente.SfsError("sin conexion")

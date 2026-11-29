@@ -194,9 +194,9 @@ def _procesar_comprobante(empresa, ruc: str, comprobante: ComprobanteEntrada, pe
             # envía sola — ver sfs_cliente.generar_y_enviar para el porqué. El
             # resumen diario (POST /empresas/{ruc}/resumenes-diarios) es quien de
             # verdad la envía, agrupada con las demás boletas pendientes.
-            fila = sfs_cliente.generar(empresa.sfs_base_url, ruc, tipo, numero)
+            fila = sfs_cliente.generar(empresa.sfs_base_url, ruc, tipo, numero, bd_path=empresa.bd_path)
         else:
-            fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, tipo, numero)
+            fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, tipo, numero, bd_path=empresa.bd_path)
     except sfs_cliente.SfsError as e:
         logger.error("SFS no disponible para %s (%s): %s", ruc, escrito["base"], e)
         rechazos.registrar(ruc, codigo, "no_disponible", str(e), "red")

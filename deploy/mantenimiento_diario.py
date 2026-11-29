@@ -22,10 +22,13 @@ Dos fases, cada umbral contado en días desde que SUNAT aceptó el documento
   2) A los DIAS_HASTA_BORRAR días de estar en archivo_frio/ (≈15 desde que
      cerró, con los valores por defecto), borra el .tar.gz definitivamente.
 
-La fila en DOCUMENTO de SFS NUNCA se borra acá (decisión explícita): el estado
-(aceptado/rechazado, fechas) sigue pudiéndose consultar por
-GET /comprobantes/{codigo} aunque cdr ya dé null por no quedar archivo. El XML
-firmado (FIRMA/) no se toca acá, así que sigue disponible en ese mismo GET.
+Fila en DOCUMENTO (cambio aprobado por Jorge el 2026-11-28): las facturas y notas
+aceptadas con más de DIAS_HASTA_HISTORICO días se pasan a BDHistorico.db, al lado de
+la base de SFS (ver app/historico.py). Siguen consultables por GET /comprobantes/{codigo}
+(cdr da null si ya no queda el archivo); el XML firmado (FIRMA/) no se toca. También
+se asegura el índice (NUM_RUC, IND_SITU, TIP_DOCU) en DOCUMENTO. Antes de la primera
+corrida real conviene ver cuánto movería:
+    python3 deploy/mantenimiento_diario.py --simular-historico
 
 El diseño es re-entrante sin necesitar una tabla propia de "ya procesado": una
 vez que el CDR se archivó, _ruta_cdr() ya no lo encuentra en DATA/RPTA, así que
@@ -47,13 +50,14 @@ from contextlib import closing
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app import configuracion, consultas  # noqa: E402
+from app import configuracion, consultas, historico  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 DIAS_HASTA_FRIO = 7
 DIAS_HASTA_BORRAR = 8  # contados desde que entra a archivo_frio/, no desde el cierre
+DIAS_HASTA_HISTORICO = int(os.getenv("FACTURADOR_API_DIAS_HISTORICO", historico.DIAS_POR_DEFECTO))
 
 # La boleta no entra acá: ya se borra sola al consumirse en un resumen (ver
 # app/resumenes.py) — para cuando esto corre, ya no queda ninguna fila suya en
@@ -105,6 +109,13 @@ def _mover_a_frio(empresa, ruc: str, tipo: str, numero: str, ruta_cdr: str) -> N
     logger.info("Archivado a frío: %s-%s (%d archivos)", tipo, numero, len(archivos))
 
 
+def _archivos_ya_en_frio(empresa, tipo: str, numero: str) -> bool:
+    """La fila solo pasa al histórico cuando sus archivos ya salieron de DATA/RPTA: este
+    script los encuentra recorriendo DOCUMENTO, así que sin fila quedarían ahí para siempre."""
+    return (_ruta_cdr(empresa, empresa.ruc, tipo, numero) is None
+            and not _archivos_data(empresa, empresa.ruc, tipo, numero))
+
+
 def procesar_empresa(empresa) -> None:
     ahora = time.time()
 
@@ -131,10 +142,28 @@ def procesar_empresa(empresa) -> None:
         except OSError:
             logger.exception("No se pudo borrar %s", ruta)
 
+    # Al final, cuando los archivos de lo cerrado ya pasaron a frío: índice y histórico.
+    # Un fallo acá (p.ej. SFS con la base bloqueada) no debe frenar a las demás empresas.
+    try:
+        historico.asegurar_indice(empresa.bd_path)
+        r = historico.archivar_aceptados(empresa.bd_path, empresa.ruc, DIAS_HASTA_HISTORICO,
+                                         listo=lambda t, n: _archivos_ya_en_frio(empresa, t, n))
+        logger.info("Histórico %s: %d facturas/notas aceptadas con más de %d días movidas "
+                    "(%d sin fecha legible, se quedan)", empresa.ruc, r["archivados"],
+                    DIAS_HASTA_HISTORICO, r["sin_fecha"])
+    except Exception:
+        logger.exception("No se pudo pasar al histórico lo de %s", empresa.ruc)
+
 
 def main() -> None:
+    simular = "--simular-historico" in sys.argv[1:]
     for empresa in configuracion.listar_empresas():
         logger.info("Mantenimiento de %s (%s)...", empresa.ruc, empresa.nombre)
+        if simular:  # solo informa lo que pasaría al histórico; no toca archivos ni filas
+            r = historico.archivar_aceptados(empresa.bd_path, empresa.ruc, DIAS_HASTA_HISTORICO, simular=True,
+                                             listo=lambda t, n, e=empresa: _archivos_ya_en_frio(e, t, n))
+            logger.info("Histórico %s: movería %d (%d sin fecha legible)", empresa.ruc, r["candidatos"], r["sin_fecha"])
+            continue
         procesar_empresa(empresa)
 
 

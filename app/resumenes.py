@@ -95,7 +95,7 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
         lineas_trd.append(_linea_trd(i, boleta))
     archivos.escribir_resumen(empresa.data_dir, ruc, numeracion_rc, lineas_rdi, lineas_trd)
 
-    fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, "RC", numeracion_rc)
+    fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, "RC", numeracion_rc, bd_path=empresa.bd_path)
 
     # Una vez que el RC quedó firmado (ind_situ pasó de '01'/'06'), las boletas ya
     # están declaradas DENTRO de su XML — se consumen sin importar si SUNAT ya

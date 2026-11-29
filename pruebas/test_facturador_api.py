@@ -85,7 +85,7 @@ assert not os.listdir(data_dir), "no debió escribir nada en DATA"
 # 3) Factura válida: se reemplaza sfs_cliente.generar_y_enviar por un doble — acá
 # NO se prueba la llamada HTTP a SFS (eso ya se validó a mano contra el SFS real
 # en la migración), se prueba que facturador-api arma bien todo lo anterior.
-sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero: {
+sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero, **_: {
     "ind_situ": "11", "des_obse": "-", "fec_gene": "02/10/2026 10:00:00", "fec_envi": "02/10/2026 10:00:01",
 }
 r = client.post(f"/empresas/{RUC}/comprobantes", json={
@@ -114,10 +114,10 @@ assert archivos_escritos == esperado, "extensiones deben quedar en MAYÚSCULAS (
 # dominio/resumen_diario.py y el comentario de ciclo_generacion.py del daemon
 # original). Si esto llama a generar_y_enviar en vez de generar(), es el mismo
 # error real que se mandó por accidente la primera vez con una empresa real.
-sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero: (_ for _ in ()).throw(
+sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero, **_: (_ for _ in ()).throw(
     AssertionError("una BOLETA no debe pasar por generar_y_enviar (se enviaría sola a SUNAT)")
 )
-sfs_cliente.generar = lambda base_url, ruc, tipo, numero: {"ind_situ": "02", "des_obse": "-"}
+sfs_cliente.generar = lambda base_url, ruc, tipo, numero, **_: {"ind_situ": "02", "des_obse": "-"}
 r = client.post(f"/empresas/{RUC}/comprobantes", json={
     "numeracion_comprobante": "B001-000001",
     "tipo_comprobante": "BOLETA",
@@ -145,7 +145,7 @@ with open(os.path.join(firma_dir, f"{RUC}-01-F002-000099.xml"), "w", encoding="u
         '</ds:Reference></ds:SignedInfo></ds:Signature>'
         '</Invoice>'
     )
-sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero: {"ind_situ": "11", "des_obse": "-"}
+sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero, **_: {"ind_situ": "11", "des_obse": "-"}
 r = client.post(f"/empresas/{RUC}/comprobantes", json={
     "numeracion_comprobante": "F002-000099",
     "tipo_comprobante": "FACTURA",
@@ -205,7 +205,7 @@ import datetime as _dt
 from app.resumenes import _LIMA
 ayer = (_dt.datetime.now(_LIMA) - _dt.timedelta(days=1)).strftime("%Y-%m-%dT10:00:00")
 
-sfs_cliente.generar = lambda base_url, ruc, tipo, numero: {"ind_situ": "02", "des_obse": "-"}
+sfs_cliente.generar = lambda base_url, ruc, tipo, numero, **_: {"ind_situ": "02", "des_obse": "-"}
 r = client.post(f"/empresas/{RUC}/comprobantes", json={
     "numeracion_comprobante": "B001-000050",
     "tipo_comprobante": "BOLETA",
@@ -224,7 +224,7 @@ with sqlite3.connect(os.path.join(bd_dir, "BDFacturador.db")) as conn:
     )
 
 llamado_con = {}
-def _generar_y_enviar_rc(base_url, ruc, tipo, numero):
+def _generar_y_enviar_rc(base_url, ruc, tipo, numero, **_):
     llamado_con["tipo"] = tipo
     llamado_con["numero"] = numero
     return {"ind_situ": "11", "des_obse": "-"}
@@ -373,7 +373,7 @@ for texto, esperado_cod in [
     assert rechazos.extraer_codigo(texto) == esperado_cod, (texto, rechazos.extraer_codigo(texto))
 print("10a. extraer_codigo OK")
 
-sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero: {
+sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero, **_: {
     "ind_situ": "10", "des_obse": "2800 - El dato ingresado en el tipo de documento no es valido",
 }
 cuerpo10 = dict(cuerpo9, numeracion_comprobante="F002-000011")
@@ -449,7 +449,7 @@ print("10d. Rechazos: filtros, sin duplicados y sin basura OK")
 # F002-000099 ya tiene su XML firmado en FIRMA/ (caso 3c): se le suma un CDR en RPTA/.
 with zipfile.ZipFile(os.path.join(rpta_dir, f"R{RUC}-01-F002-000099.zip"), "w") as z:
     z.writestr(f"R{RUC}-01-F002-000099.xml", "<ApplicationResponse>CDR 99</ApplicationResponse>")
-sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero: {"ind_situ": "11", "des_obse": "-"}
+sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero, **_: {"ind_situ": "11", "des_obse": "-"}
 cuerpo99 = {
     "numeracion_comprobante": "F002-000099", "tipo_comprobante": "FACTURA",
     "fecha_emision": "2026-10-05T10:00:00", "total": 118.00, "gravadas": 100.00, "igv": 18.00,
@@ -470,7 +470,7 @@ r = client.post(f"/empresas/{RUC}/comprobantes?incluir=xml", json=cuerpo99)
 assert r.json()["xml"] and r.json()["cdr"] is None, "solo lo pedido"
 
 # Antes de firmar no hay XML aunque se pida (F002-000010 nunca tuvo uno en FIRMA/).
-sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero: {"ind_situ": "01", "des_obse": "-"}
+sfs_cliente.generar_y_enviar = lambda base_url, ruc, tipo, numero, **_: {"ind_situ": "01", "des_obse": "-"}
 r = client.post(f"/empresas/{RUC}/comprobantes?incluir=xml,cdr", json=cuerpo9)
 assert r.status_code == 201 and r.json()["xml"] is None and r.json()["cdr"] is None
 
@@ -529,7 +529,7 @@ def _hay_doc(numero):
         return c.execute("SELECT IND_SITU FROM DOCUMENTO WHERE NUM_DOCU=?", (numero,)).fetchone()
 
 enviados = []
-def _sfs_envia(base_url, ruc, tipo, numero):
+def _sfs_envia(base_url, ruc, tipo, numero, **_):
     # Lo que importa: al llegar acá la fila vieja YA no debe estar (si no, SFS la devolvería tal cual)
     enviados.append((numero, _hay_doc(numero)))
     return {"ind_situ": "11", "des_obse": "-"}
@@ -589,7 +589,7 @@ assert enviados[-1] == ("F002-000024", ("11",)), "la fila de un aceptado debe se
 _doc("03", "B001-000030", "06", "Error al firma archivo XML")
 ci.consultar_comprobante = _ci_no_debe_llamarse
 vistos_generar = []
-def _generar_boleta(base_url, ruc, tipo, numero):
+def _generar_boleta(base_url, ruc, tipo, numero, **_):
     vistos_generar.append((numero, _hay_doc(numero)))
     return {"ind_situ": "02", "des_obse": "-"}
 sfs_cliente.generar = _generar_boleta

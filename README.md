@@ -432,9 +432,14 @@ Dos pasos, contados en días desde que SUNAT aceptó cada documento:
 2. A los **8 días más** en `archivo_frio/` (≈15 días desde el cierre), borra el
    `.tar.gz` definitivamente.
 
-La fila en `DOCUMENTO` de SFS **nunca se borra**: `GET /comprobantes/{codigo}`
-sigue devolviendo el estado aunque `cdr` ya dé `null` por no quedar
-archivo. Correrlo una vez al día por cron en el servidor:
+Las facturas y notas **aceptadas** con más de 30 días (`FACTURADOR_API_DIAS_HISTORICO`),
+cuyos archivos ya pasaron a frío, salen de `DOCUMENTO` y pasan a `bd/BDHistorico.db`
+(ver `app/historico.py`): la bandeja de SFS no crece sin límite. Siguen consultables por
+`GET /comprobantes/{codigo}` (con `cdr` en `null` si ya no queda archivo), y si el emisor
+vuelve a mandar uno, no se reenvía a SUNAT. Errores, rechazos, anulados, boletas y RC no se
+mueven nunca. También crea el índice `(NUM_RUC, IND_SITU, TIP_DOCU)` en `DOCUMENTO`. Para
+ver cuánto movería sin tocar nada: `python3 deploy/mantenimiento_diario.py --simular-historico`.
+Correrlo una vez al día por cron en el servidor:
 
 ```bash
 # crontab -e (usuario ubuntu)

@@ -312,7 +312,7 @@ def _reintentar(empresa, fila: dict) -> None:
         return
 
     try:
-        resultado = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, tipo, numero)
+        resultado = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, tipo, numero, bd_path=empresa.bd_path)
     except sfs_cliente.SfsError as e:
         _intento_fallido(fila, f"SFS no disponible: {e}")
         return

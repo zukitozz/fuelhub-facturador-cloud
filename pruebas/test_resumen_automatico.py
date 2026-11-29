@@ -64,7 +64,7 @@ def fila(tipo, numero):
 # SFS doble: el envío del RC lo deja registrado como lo haría SFS, según `modo`.
 modo = {"v": "ok"}
 enviados = []
-def _sfs(base_url, ruc, tipo, numero):
+def _sfs(base_url, ruc, tipo, numero, **_):
     enviados.append(numero)
     if modo["v"] == "corte":
         raise sfs_cliente.SfsError("sin conexion")

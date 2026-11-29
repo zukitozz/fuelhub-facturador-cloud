@@ -3,7 +3,8 @@ Pruebas de humo de deploy/mantenimiento_diario.py. Se simulan los dos umbrales
 de antigüedad retrocediendo el mtime de los archivos con os.utime (no se espera
 días reales) — eso es lo único que el script mira para decidir, así que alcanza
 para probar las dos fases de punta a punta: DATA+CDR -> archivo_frio/ -> borrado
-definitivo, dejando siempre la fila de DOCUMENTO intacta.
+definitivo, dejando la fila de DOCUMENTO intacta mientras no toque pasarla al histórico
+(paso 5, ver app/historico.py).
 """
 import os, sys, sqlite3, zipfile, tempfile, time
 
@@ -21,6 +22,9 @@ procesados_dir = os.path.join(rpta_dir, "procesados")
 bd_dir = os.path.join(base, "bd")
 for d in (data_dir, rpta_dir, procesados_dir, bd_dir):
     os.makedirs(d, exist_ok=True)
+
+# Pasos 1-4: el histórico no entra en juego (umbral enorme); el 5 lo prueba.
+mantenimiento.DIAS_HASTA_HISTORICO = 10**6
 
 empresa = configuracion.Empresa(ruc=RUC, nombre="PRUEBA", sfs_base_url="http://localhost:0", ruta_base=base)
 
@@ -91,5 +95,24 @@ with sqlite3.connect(bd_path) as conn:
         "SELECT IND_SITU FROM DOCUMENTO WHERE NUM_RUC=? AND NUM_DOCU='F002-000002'", (RUC,)
     ).fetchone()
 assert fila == ("11",), "la fila de DOCUMENTO debe sobrevivir incluso al borrado definitivo"
+
+# 5) Histórico: con el umbral de 30 días, la fila (enviada el 01/10/2026) pasa a
+# BDHistorico.db porque sus archivos ya salieron de DATA/RPTA, y sigue consultable. Otra
+# factura igual de antigua pero con sus archivos todavía en DATA se queda en DOCUMENTO.
+from app import consultas, historico
+with sqlite3.connect(bd_path) as conn:
+    conn.execute("INSERT INTO DOCUMENTO VALUES (?,?,?,?,?,?,?,?,?)",
+                 (RUC, "01", "F002-000003", f"{RUC}-01-F002-000003", "11", "-",
+                  "01/10/2026 10:00:00", "01/10/2026 10:00:01", None))
+open(os.path.join(data_dir, f"{RUC}-01-F002-000003.CAB"), "w").close()
+mantenimiento.DIAS_HASTA_HISTORICO = 30
+mantenimiento.procesar_empresa(empresa)
+with sqlite3.connect(bd_path) as conn:
+    vivas = {n for (n,) in conn.execute("SELECT NUM_DOCU FROM DOCUMENTO")}
+    indices = {n for (n,) in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+print("5. Histórico -> quedan en DOCUMENTO:", vivas)
+assert vivas == {"F002-000003"}, vivas
+assert historico.INDICE in indices, indices
+assert consultas.consultar_estado(bd_path, RUC, "01", "F002-000002")["ind_situ"] == "11"
 
 print("\nTODO OK")
