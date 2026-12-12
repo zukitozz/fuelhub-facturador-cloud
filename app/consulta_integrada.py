@@ -71,9 +71,14 @@ def _token(cred) -> str:
 def consultar_comprobante(empresa, ruc: str, tipo: str, serie: str, numero: str,
                           fecha_emision, monto: float) -> tuple[str, str]:
     """(estado, detalle). Nunca lanza: ante cualquier duda devuelve DESCONOCIDO, que
-    el caller debe tratar como "no reenviar a ciegas"."""
-    cred = configuracion.credenciales_consulta(empresa)
-    if cred is None:
+    el caller debe tratar como "no reenviar a ciegas".
+
+    Si SUNAT rechaza una credencial (responde con un error HTTP, p.ej. 400/401 al
+    pedir el token o al consultar) se prueba con la siguiente — ver
+    configuracion.credenciales_consulta_candidatas. Una falla de red no: la otra
+    credencial va por la misma red y solo duplicaría la espera."""
+    candidatas = configuracion.credenciales_consulta_candidatas(empresa)
+    if not candidatas:
         return DESCONOCIDO, "faltan credenciales de consulta (bloque consulta_integrada o sol_client_* en empresas.yaml)"
     cuerpo = {
         "numRuc": ruc,
@@ -83,6 +88,18 @@ def consultar_comprobante(empresa, ruc: str, tipo: str, serie: str, numero: str,
         "fechaEmision": fecha_emision.strftime("%d/%m/%Y"),
         "monto": f"{monto:.2f}",
     }
+    resultado = (DESCONOCIDO, "sin respuesta")
+    for i, cred in enumerate(candidatas):
+        resultado, reintentar = _consultar_con(cred, cuerpo, serie, numero)
+        if not reintentar or i == len(candidatas) - 1:
+            return resultado
+        logger.warning("Consulta integrada de %s-%s: la credencial de %s falló (%s); se prueba con la siguiente.",
+                       serie, numero, cred.ruc, resultado[1])
+    return resultado
+
+
+def _consultar_con(cred, cuerpo: dict, serie: str, numero: str) -> tuple[tuple[str, str], bool]:
+    """((estado, detalle), conviene_probar_otra_credencial)."""
     try:
         token = _token(cred)
         r = _post(
@@ -94,11 +111,11 @@ def consultar_comprobante(empresa, ruc: str, tipo: str, serie: str, numero: str,
         if e.code == 401:  # token vencido antes de lo anunciado: se renueva en la próxima
             _tokens.pop(cred.client_id, None)
         logger.warning("Consulta integrada de %s-%s rechazada: HTTP %s", serie, numero, e.code)
-        return DESCONOCIDO, f"HTTP {e.code}"
+        return (DESCONOCIDO, f"HTTP {e.code}"), True
     except Exception as e:
         logger.warning("No se pudo consultar a SUNAT por %s-%s: %s", serie, numero, e)
-        return DESCONOCIDO, str(e)
+        return (DESCONOCIDO, str(e)), False
 
     codigo = str((r.get("data") or {}).get("estadoCp", ""))
     estado = _ESTADO_CP.get(codigo, DESCONOCIDO)
-    return estado, r.get("message") or f"estadoCp={codigo}"
+    return (estado, r.get("message") or f"estadoCp={codigo}"), False
