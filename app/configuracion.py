@@ -129,8 +129,25 @@ def credenciales_consulta(empresa: Empresa) -> CredencialesConsulta | None:
     """Las propias de la empresa si las tiene; si no, las globales del bloque
     'consulta_integrada' de empresas.yaml (una sola credencial sirve para consultar
     comprobantes de cualquier emisor). None si no hay ninguna."""
+    candidatas = credenciales_consulta_candidatas(empresa)
+    return candidatas[0] if candidatas else None
+
+
+def credenciales_consulta_candidatas(empresa: Empresa) -> list[CredencialesConsulta]:
+    """Todas las credenciales con las que se puede consultar, en orden de preferencia:
+    primero las propias de la empresa y después las globales. Si SUNAT rechaza las
+    propias (se vio con Pachacútec: HTTP 400 en cada consulta, dic 2026) el caller
+    prueba con las globales en vez de quedarse sin poder verificar nada."""
+    candidatas = []
     if empresa.sol_client_id and empresa.sol_client_secret:
-        return CredencialesConsulta(empresa.ruc, empresa.sol_client_id, empresa.sol_client_secret)
+        candidatas.append(CredencialesConsulta(empresa.ruc, empresa.sol_client_id, empresa.sol_client_secret))
+    glob = _credenciales_consulta_globales()
+    if glob is not None and all(glob.client_id != c.client_id for c in candidatas):
+        candidatas.append(glob)
+    return candidatas
+
+
+def _credenciales_consulta_globales() -> CredencialesConsulta | None:
     with _lock:
         if not os.path.exists(_RUTA_EMPRESAS):
             return None

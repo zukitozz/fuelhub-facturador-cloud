@@ -357,8 +357,34 @@ configuracion._RUTA_EMPRESAS = ruta_yaml
 assert configuracion.credenciales_consulta(empresa_fake) == configuracion.CredencialesConsulta("20111111111", "gid", "gsec")
 propia = __import__("dataclasses").replace(empresa_fake, sol_client_id="pid", sol_client_secret="psec")
 assert configuracion.credenciales_consulta(propia) == configuracion.CredencialesConsulta(RUC, "pid", "psec")
+
+# 9e) Si SUNAT rechaza la credencial propia (HTTP 400, caso real de Pachacútec en
+# dic 2026), se prueba con la global en vez de quedarse en DESCONOCIDO.
+import urllib.error, datetime as _dt9
+assert [c.client_id for c in configuracion.credenciales_consulta_candidatas(propia)] == ["pid", "gid"]
+_post_orig, _token_orig = ci._post, ci._token
+usadas = []
+def _token_falso(cred):
+    usadas.append(cred.client_id)
+    if cred.client_id == "pid":
+        raise urllib.error.HTTPError("u", 400, "Bad Request", {}, None)
+    return "tok"
+ci._token = _token_falso
+ci._post = lambda url, data, headers: {"data": {"estadoCp": "0"}, "message": "Operation Success! "}
+r9e = _consultar_real(propia, RUC, "01", "F003", "12672", _dt9.datetime(2026, 12, 6), 50.0)
+assert r9e[0] == ci.NO_EXISTE and usadas == ["pid", "gid"], (r9e, usadas)
+# una falla de red NO prueba la otra credencial (misma red, solo duplicaría la espera)
+usadas.clear()
+def _token_sin_red(cred):
+    usadas.append(cred.client_id)
+    raise OSError("sin red")
+ci._token = _token_sin_red
+assert _consultar_real(propia, RUC, "01", "F003", "12672", _dt9.datetime(2026, 12, 6), 50.0)[0] == ci.DESCONOCIDO
+assert usadas == ["pid"], usadas
+ci._post, ci._token = _post_orig, _token_orig
 configuracion._RUTA_EMPRESAS = _ruta_orig
 print("9d. Credenciales globales y propias OK")
+print("9e. Credencial propia rechazada -> se usa la global OK")
 
 # 10) Rechazos: se anotan, se pueden listar y traen el código de SUNAT separado.
 import app.rechazos as rechazos
