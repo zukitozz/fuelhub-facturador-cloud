@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 
-from . import archivos, ciclo, configuracion, consulta_integrada, consultas, estados, guias, qr, seguridad, rechazos, registro_resumenes, reenvio, reintentos, resumenes, sfs_cliente, simulado, ticket_resumen
+from . import anulaciones, archivos, ciclo, configuracion, consulta_integrada, consultas, estados, guias, qr, seguridad, rechazos, registro_resumenes, reenvio, reintentos, resumenes, sfs_cliente, simulado, ticket_resumen
 from .esquemas import ComprobanteAceptado, ComprobanteEntrada, EstadoComprobante, GuiaEntrada
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -115,13 +115,55 @@ def crear_comprobante(
         None, description="xml y/o cdr, separados por coma: adjunta el XML firmado y/o el CDR en la respuesta"),
 ):
     pedido = _incluir_o_400(incluir)
+    codigo = f"{comprobante.tipo_comprobante}-{comprobante.numeracion_comprobante}"
+    if comprobante.anulada and comprobante.tipo_comprobante != "03":
+        if configuracion.obtener_empresa(ruc):
+            rechazos.registrar(ruc, codigo, "invalido", "anulada=true solo aplica a boletas", "validacion")
+        raise HTTPException(status_code=422, detail="anulada=true solo aplica a boletas (03); "
+                                                    "una factura o nota se anula con una nota de crédito.")
     if simulado.es_simulado(ruc):
+        if comprobante.anulada:
+            return ComprobanteAceptado(codigo=codigo, estado=anulaciones.BAJA_PENDIENTE,
+                                       des_obse="Simulado: anulación registrada.")
         return simulado.aceptar(comprobante, pedido)
     empresa = _empresa_o_404(ruc)
     # Un solo envío a la vez por comprobante: el reintento automático no debe cruzarse
     # con este POST (ver app/reintentos.py).
-    with reintentos.bloqueo(ruc, f"{comprobante.tipo_comprobante}-{comprobante.numeracion_comprobante}"):
+    with reintentos.bloqueo(ruc, codigo):
+        if comprobante.anulada:
+            return _anular_boleta(empresa, ruc, comprobante, codigo)
         return _procesar_comprobante(empresa, ruc, comprobante, pedido)
+
+
+def _anular_boleta(empresa, ruc: str, comprobante: ComprobanteEntrada, codigo: str) -> ComprobanteAceptado:
+    """Boleta ya declarada que se anula: no pasa por SFS, queda pendiente para ir con estado 3
+    en el próximo resumen diario. Ver app/anulaciones.py."""
+    try:
+        anulacion = anulaciones.solicitar(empresa, ruc, comprobante)
+    except anulaciones.NoAnulable as e:
+        raise HTTPException(status_code=e.http, detail=str(e)) from e
+    estado, des_obse, _ = anulaciones.estado_publico(empresa, anulacion)
+    return ComprobanteAceptado(codigo=codigo, estado=estado, des_obse=des_obse)
+
+
+def _boleta_anulada(empresa, ruc: str, tipo: str, numero: str, codigo: str) -> EstadoComprobante | None:
+    """Si se pidió anular esta boleta, su estado es el de la anulación (ver app/anulaciones.py)."""
+    if tipo != "03":
+        return None
+    anulacion = anulaciones.obtener(ruc, numero)
+    if anulacion is None:
+        return None
+    estado, des_obse, fila_rc = anulaciones.estado_publico(empresa, anulacion)
+    cdr = None
+    if estado == anulaciones.BAJA_ACEPTADA and fila_rc:
+        cdr = consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, "RC",
+                                        anulacion["numeracion_rc"])
+    return EstadoComprobante(
+        codigo=codigo, estado=estado, des_obse=des_obse,
+        fec_gene=fila_rc["fec_gene"] if fila_rc else None,
+        fec_envi=fila_rc["fec_envi"] if fila_rc else None,
+        cdr=cdr,
+    )
 
 
 @app.post(
@@ -305,6 +347,9 @@ def consultar_comprobante(ruc: str, codigo: str):
 
     estado_sfs = consultas.consultar_estado(empresa.bd_path, ruc, tipo, numero)
     if estado_sfs is None:
+        anulada = _boleta_anulada(empresa, ruc, tipo, numero, codigo)
+        if anulada:
+            return anulada
         declarada = _boleta_en_resumen(empresa, ruc, tipo, numero, codigo)
         if declarada:
             return declarada
@@ -409,6 +454,8 @@ def listar_resumenes(
             "enviado_en": datetime.fromtimestamp(r["enviado_en"], rechazos._LIMA).isoformat(timespec="seconds"),
             "cantidad_boletas": len(r["boletas"]),
             "boletas": r["boletas"],
+            # Boletas de resúmenes anteriores que este RC llevó con estado 3 (anuladas).
+            "anuladas": anulaciones.de_rc(ruc, r["numeracion_rc"]),
             "estado": estados.legible(sfs["ind_situ"]) if sfs else "desconocido",
             "des_obse": sfs["des_obse"] if sfs else "",
         })
@@ -433,7 +480,7 @@ def crear_resumen_diario(ruc: str):
             # Las boletas van en el detalle: es lo que permite saber cuáles reencolar
             rechazos.registrar(ruc, resultado["numeracion_rc"], resultado["estado"],
                                resultado["des_obse"], "resumen",
-                               detalle={"boletas": resultado["boletas"]},
+                               detalle={"boletas": resultado["boletas"], "anuladas": resultado["anuladas"]},
                                descripcion_error=resultado["descripcion_error"])
         return resultado
     except resumenes.SinPendientes:

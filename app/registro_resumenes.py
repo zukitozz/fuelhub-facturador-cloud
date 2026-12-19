@@ -99,7 +99,9 @@ def reconstruir(empresa, numeraciones_rc: list[str]) -> int:
         try:
             with open(ruta, encoding="utf-8") as fh:
                 lineas = [l.rstrip("\n").split("|") for l in fh if l.strip()]
-            boletas = [c[3] for c in lineas if len(c) > 3]
+            # Una línea con estado 3 (columna 23) es la anulación de una boleta declarada en
+            # otro resumen (ver app/anulaciones.py): no se registra como declarada acá.
+            boletas = [c[3] for c in lineas if len(c) > 3 and not (len(c) > 22 and c[22] == "3")]
             fecha_ref = lineas[0][0] if lineas else None
         except (OSError, IndexError):
             continue

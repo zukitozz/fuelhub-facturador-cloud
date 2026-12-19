@@ -13,7 +13,8 @@ Qué hace cada corrida de una empresa:
      declara una sola fecha de referencia, y SUNAT rechaza el resumen entero si esa fecha
      está fuera de plazo; una boleta vencida no se puede salvar, así que no arrastra a las
      demás. Quedan anuladas en SFS y en /reintentos (estado anulado).
-  2. Se arma y envía un resumen por cada fecha pendiente, hasta que no queden.
+  2. Se arma y envía un resumen por cada fecha pendiente, hasta que no queden. Las boletas
+     ya declaradas cuya anulación se pidió (app/anulaciones.py) entran acá con estado 3.
   3. Un resumen que SFS deja en error o rechazado queda en /reintentos como 'manual', con
      las boletas que declaraba. El ticket de los enviados lo resuelve app/reintentos.py.
   4. Qué boletas entraron en cada resumen queda en app/registro_resumenes.py, y se consulta
@@ -85,11 +86,12 @@ def _correr(empresa, hoy: date) -> tuple[list[dict], list[str], str | None]:
         enviados.append(resultado)
         if resultado["estado"] in rechazos.ESTADOS_RECHAZO:
             rechazos.registrar(ruc, resultado["numeracion_rc"], resultado["estado"], resultado["des_obse"],
-                               "resumen", detalle={"boletas": resultado["boletas"]},
+                               "resumen", detalle={"boletas": resultado["boletas"], "anuladas": resultado["anuladas"]},
                                descripcion_error=resultado["descripcion_error"])
             reintentos.registrar_manual(
                 ruc, "RC", resultado["numeracion_rc"],
-                f"el resumen quedó en '{resultado['estado']}'; boletas: {', '.join(resultado['boletas'])}",
+                f"el resumen quedó en '{resultado['estado']}'; boletas: {', '.join(resultado['boletas'])}"
+                + (f"; anuladas: {', '.join(resultado['anuladas'])}" if resultado["anuladas"] else ""),
                 resultado["des_obse"])
             if resultado["estado"] == "error":
                 # SFS no lo envió y las boletas siguen pendientes: se vuelve a intentar.
@@ -123,6 +125,7 @@ def ciclo_empresa(empresa) -> None:
             registro_resumenes.guardar_corrida(
                 ruc, fecha, HECHA, intentos, None,
                 f"{len(enviados)} resumen(es), {sum(r['cantidad_boletas'] for r in enviados)} boletas, "
+                f"{sum(len(r['anuladas']) for r in enviados)} anulación(es) (estado 3), "
                 f"{len(anuladas)} anulada(s) por plazo")
             if enviados or anuladas:
                 logger.info("%s resumen diario: %s enviado(s), %s boleta(s) anulada(s) por plazo",

@@ -29,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from dominio.resumen_diario import _linea_rdi, _linea_trd
 
-from . import archivos, consultas, estados, rechazos, registro_resumenes, sfs_cliente
+from . import anulaciones, archivos, consultas, estados, rechazos, registro_resumenes, sfs_cliente
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ MAX_RESUMENES_DIA = 40   # freno contra bucles; debe quedar por encima de MAX_RE
 
 
 class SinPendientes(Exception):
-    """No hay boletas de días anteriores listas para resumir."""
+    """No hay boletas de días anteriores (ni anulaciones) listas para resumir."""
 
 
 def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
@@ -76,6 +76,12 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
             continue
         candidatas.append((fecha_boleta, cab))
 
+    # Boletas ya declaradas cuya anulación se pidió: van con estado 3 (ver app/anulaciones.py).
+    # Se agrupan por su fecha de emisión igual que las demás, porque un RC declara una sola
+    # fecha de referencia.
+    for anulada in anulaciones.pendientes(ruc, hoy):
+        candidatas.append((date.fromisoformat(anulada["fecha_emision"]), anulada))
+
     if not candidatas:
         raise SinPendientes()
 
@@ -91,7 +97,8 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
 
     lineas_rdi, lineas_trd = [], []
     for i, boleta in enumerate(boletas, start=1):
-        lineas_rdi.append(_linea_rdi(boleta["fecha_emision"], fecha_resumen_str, boleta, boleta["receptor"]))
+        lineas_rdi.append(_linea_rdi(boleta["fecha_emision"], fecha_resumen_str, boleta, boleta["receptor"],
+                                     estado="3" if boleta.get("anulacion") else "1"))
         lineas_trd.append(_linea_trd(i, boleta))
     archivos.escribir_resumen(empresa.data_dir, ruc, numeracion_rc, lineas_rdi, lineas_trd)
 
@@ -102,15 +109,19 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
     # confirmó el envío o sigue resolviendo el ticket (el resumen es asíncrono,
     # ver sfs_cliente.generar_y_enviar), porque reintentarlas sueltas después
     # sería declararlas dos veces.
+    nuevas = [b["numeracion_comprobante"] for b in boletas if not b.get("anulacion")]
+    anuladas = [b["numeracion_comprobante"] for b in boletas if b.get("anulacion")]
     if fila.get("ind_situ") not in ("01", "06"):
-        for boleta in boletas:
-            numero = boleta["numeracion_comprobante"]
+        for numero in nuevas:
             archivos.limpiar_boleta(empresa.data_dir, ruc, numero)
             consultas.eliminar_documento(empresa.bd_path, ruc, "03", numero)
+        # Las anuladas no están en la bandeja de SFS (salieron con su primer resumen): solo
+        # se anota en qué RC fueron.
+        anulaciones.marcar_declaradas(ruc, anuladas, numeracion_rc)
         # Recuerda qué boletas entraron (la bandeja de SFS ya las borró): ver registro_resumenes.
+        # Solo las nuevas: una anulada sigue apuntando al RC que la declaró la primera vez.
         try:
-            registro_resumenes.guardar(ruc, numeracion_rc, dia.isoformat(),
-                                       [b["numeracion_comprobante"] for b in boletas])
+            registro_resumenes.guardar(ruc, numeracion_rc, dia.isoformat(), nuevas)
         except Exception:
             logger.exception("No se pudo registrar el resumen %s %s", ruc, numeracion_rc)
 
@@ -119,10 +130,13 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
     codigo_error = rechazos.extraer_codigo(des_obse) if estado in rechazos.ESTADOS_RECHAZO else None
     return {
         "numeracion_rc": numeracion_rc,
-        "cantidad_boletas": len(boletas),
+        "cantidad_boletas": len(nuevas),
         # Cuáles entraron: si el resumen se rechaza o SUNAT observa boletas, quien llama
         # necesita saber a cuáles marcar/reencolar (el RC ya no guarda esa relación).
-        "boletas": [b["numeracion_comprobante"] for b in boletas],
+        # Solo las declaradas con estado 1: quien reencola un resumen rechazado no debe
+        # tocar las anuladas.
+        "boletas": nuevas,
+        "anuladas": anuladas,
         "estado": estado,
         "des_obse": des_obse,
         "codigo_error": codigo_error,

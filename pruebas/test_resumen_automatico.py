@@ -174,4 +174,68 @@ assert registro.reconstruir(empresa, ["RC-20260101-001", "RC-20260101-999"]) == 
 assert registro.rc_de_boleta(RUC, "B009-000002") == "RC-20260101-001"
 assert registro.reconstruir(empresa, ["RC-20260101-001"]) == 0, "no duplica"
 print("9. Reconstrucción desde .RDI OK")
+
+# 10) Anulación de una boleta ya declarada: va con estado 3 en el próximo resumen.
+import app.resumenes as resumenes_mod
+modo["v"] = "ok"
+def set_situ(numero_rc, ind):
+    with sqlite3.connect(BD) as c:
+        c.execute("UPDATE DOCUMENTO SET IND_SITU=? WHERE TIP_DOCU='RC' AND NUM_DOCU=?", (ind, numero_rc))
+def anular(numero, tipo="BOLETA"):
+    return client.post(f"/empresas/{RUC}/comprobantes", json={
+        "numeracion_comprobante": numero, "tipo_comprobante": tipo, "anulada": True,
+        "fecha_emision": f"{hoy - timedelta(days=1)}T10:00:00", "total": 10.00,
+        "items": [{"descripcion": "X", "valor": 8.474576, "valor_venta": 8.47, "igv_venta": 1.53, "precio": 10.00}]})
+
+r = anular("B001-000999")
+assert r.status_code == 409 and "todavía no fue declarada" in r.json()["detail"], r.text
+rc1_num = registro.rc_de_boleta(RUC, "B001-000001")
+r = anular("B001-000001")
+assert r.status_code == 409 and "todavía no está aceptado" in r.json()["detail"], r.text
+assert anular("F001-000001", "FACTURA").status_code == 422
+print("10a. Anulación rechazada si la boleta no está declarada o su RC no está aceptado OK")
+
+set_situ(rc1_num, "03")
+r = anular("B001-000001")
+assert r.status_code == 201 and r.json()["estado"] == "baja_pendiente", r.text
+assert anular("B001-000001").json()["estado"] == "baja_pendiente", "repetir no duplica"
+r = client.get(f"/empresas/{RUC}/comprobantes/03-B001-000001")
+assert r.json()["estado"] == "baja_pendiente", r.text
+print("10b. Anulación registrada y visible en el GET OK")
+
+enviados.clear()
+res = resumenes_mod.armar_y_enviar_resumen(empresa, RUC)
+assert res["anuladas"] == ["B001-000001"] and res["boletas"] == ["B001-000030"], res
+rdi = open(os.path.join(data_dir, f"{RUC}-{res['numeracion_rc']}.RDI".replace("-RC-RC-", "-RC-")), encoding="utf-8").read()
+linea_anulada = next(l for l in rdi.splitlines() if "|B001-000001|" in l)
+assert linea_anulada.endswith("|3|") and "|8.47|" in linea_anulada and "|10.00|" in linea_anulada, linea_anulada
+assert next(l for l in rdi.splitlines() if "|B001-000030|" in l).endswith("|1|")
+assert registro.rc_de_boleta(RUC, "B001-000001") == rc1_num, "la boleta sigue apuntando a su primer RC"
+assert client.get(f"/empresas/{RUC}/comprobantes/03-B001-000001").json()["estado"] == "baja_enviada"
+set_situ(res["numeracion_rc"], "03")
+r = client.get(f"/empresas/{RUC}/comprobantes/03-B001-000001")
+assert r.json()["estado"] == "baja_aceptada" and res["numeracion_rc"] in r.json()["des_obse"], r.text
+lista = client.get(f"/empresas/{RUC}/resumenes").json()["resumenes"]
+assert next(x for x in lista if x["numeracion_rc"] == res["numeracion_rc"])["anuladas"] == ["B001-000001"]
+assert anular("B001-000001").json()["estado"] == "baja_aceptada", "ya anulada: no se vuelve a mandar"
+try:
+    resumenes_mod.armar_y_enviar_resumen(empresa, RUC); assert False, "no debía quedar nada pendiente"
+except resumenes_mod.SinPendientes:
+    pass
+print("10c. El resumen lleva la anulación con estado 3 y el GET sigue su veredicto OK")
+
+plazo = reintentos.PLAZO_ENVIO_DIAS
+reintentos.PLAZO_ENVIO_DIAS = 0
+r = anular("B001-000002")
+assert r.status_code == 422 and "plazo" in r.json()["detail"], r.text
+reintentos.PLAZO_ENVIO_DIAS = plazo
+print("10d. Anulación fuera de plazo rechazada OK")
+
+open(os.path.join(data_dir, f"{RUC}-RC-20260102-001.RDI"), "w", encoding="utf-8").write(
+    "2025-12-31|2026-01-02|03|B009-000001|0|0|PEN|1.00|0.00|0.00|0.00|0.00|0.00|1.18|||||||||3|\n"
+    "2026-01-01|2026-01-02|03|B009-000003|0|0|PEN|1.00|0.00|0.00|0.00|0.00|0.00|1.18|||||||||1|\n")
+assert registro.reconstruir(empresa, ["RC-20260102-001"]) == 1
+assert registro.rc_de_boleta(RUC, "B009-000001") == "RC-20260101-001", "una línea con estado 3 no se registra como declarada"
+assert registro.rc_de_boleta(RUC, "B009-000003") == "RC-20260102-001"
+print("10e. La reconstrucción ignora las líneas con estado 3 OK")
 print("TODO OK")
