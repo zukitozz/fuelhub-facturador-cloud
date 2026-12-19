@@ -56,6 +56,10 @@ class ComprobanteEntrada(BaseModel):
     receptor: Receptor = Receptor()
     items: list[Item]
     referencia: Optional[Referencia] = None  # obligatoria si tipo_comprobante es nota
+    anulada: bool = Field(
+        False,
+        description="Solo boletas: pide anular una boleta YA declarada y aceptada en un resumen diario. "
+                    "No se vuelve a firmar: va con estado 3 en el próximo resumen. Ver app/anulaciones.py")
 
     @field_validator("tipo_comprobante")
     @classmethod
@@ -71,7 +75,7 @@ class ComprobanteEntrada(BaseModel):
 
 class ComprobanteAceptado(BaseModel):
     codigo: str = Field(..., description="tipo-numeracion, usar en GET /comprobantes/{codigo}")
-    estado: str = Field(..., description="pendiente/generado/aceptado/aceptado_con_observaciones/rechazado/error/anulado/validando/enviado — ver app/estados.py")
+    estado: str = Field(..., description="pendiente/generado/aceptado/aceptado_con_observaciones/rechazado/error/anulado/validando/enviado — ver app/estados.py; para una boleta con anulada=true: baja_pendiente/baja_enviada/baja_aceptada/baja_rechazada — ver app/anulaciones.py")
     des_obse: str
     hash: Optional[str] = Field(None, description="DigestValue del XML firmado; null si todavía no se firmó")
     qr: Optional[str] = Field(None, description="Los 10 campos del QR de SUNAT, separados por '|'; null si todavía no se firmó")

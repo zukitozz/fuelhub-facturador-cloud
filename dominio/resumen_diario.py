@@ -11,7 +11,7 @@ _COLS_RDI = 23
 _COLS_TRD = 6
 
 
-def _linea_rdi(fecha_emision: str, fecha_resumen: str, boleta: dict, receptor: dict) -> str:
+def _linea_rdi(fecha_emision: str, fecha_resumen: str, boleta: dict, receptor: dict, estado: str = "1") -> str:
     """
     Una línea del .RDI: PipeResumenBoletaParser no lee una cabecera única sino una
     línea por boleta con este mismo layout de 23 columnas.
@@ -20,7 +20,9 @@ def _linea_rdi(fecha_emision: str, fecha_resumen: str, boleta: dict, receptor: d
     ConvertirRBoletasXML.ftl, que es lo que arma el XML final):
       - tipDocResumen -> <cbc:DocumentTypeCode>: el TIPO de comprobante, "03" para
         una boleta. Poner "1" acá lo rechaza SUNAT con el error 2241.
-      - tipEstado     -> <cbc:ConditionCode>: el estado de la línea, "1" = nueva.
+      - tipEstado     -> <cbc:ConditionCode>: el estado de la línea, "1" = nueva,
+        "3" = anulada (solo para una boleta que SUNAT ya recibió en otro resumen; ver
+        app/anulaciones.py). `estado` es ese valor.
 
     Los bloques de documento modificado y de percepción son opcionales, y la
     plantilla los emite con `<#if serDocModifico != "">` / `<#if tipRegPercepcion
@@ -29,6 +31,8 @@ def _linea_rdi(fecha_emision: str, fecha_resumen: str, boleta: dict, receptor: d
     esos 8 campos van vacíos. Es lo contrario de lo que hace el resto de los
     archivos del daemon, donde "-" es el relleno habitual.
     """
+    if estado not in ("1", "3"):
+        raise ValueError(f".RDI: estado de línea {estado!r} no soportado (1 = nueva, 3 = anulada)")
     tipo_doc_rec = _campo_pipe(receptor.get("tipo_documento"), "0")
     num_doc_rec  = _campo_pipe(receptor.get("numero_documento"), "00000000")
     grav  = formatear_decimal(boleta["gravadas"])
@@ -39,7 +43,7 @@ def _linea_rdi(fecha_emision: str, fecha_resumen: str, boleta: dict, receptor: d
         f"{grav:.2f}", "0.00", "0.00", "0.00", "0.00", "0.00", f"{total:.2f}",
         "", "", "", "",
         "", "", "", "",
-        "1",
+        estado,
     ]
     # Una columna de más o de menos hace que el SFS rechace el archivo entero con
     # un mensaje que no dice cuál falta; mejor que salte acá.

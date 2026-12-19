@@ -356,6 +356,36 @@ Los resúmenes anteriores al registro se reconstruyen solos desde su `.RDI`.
 Ver [docs/especificacion-consumo-api.md](docs/especificacion-consumo-api.md) (sección 3) para
 los cambios que hacen los sistemas que consumen la API.
 
+## Anular una boleta ya declarada (estado 3)
+
+Una boleta no se da de baja con una comunicación de baja: va en el resumen diario con
+estado 3. SUNAT solo lo acepta si la boleta ya fue informada antes, así que el flujo
+tiene dos noches:
+
+1. Día D: se emite la boleta. En el RC de D+1 (00:10) va con estado 1, como siempre.
+2. Día D+1, con ese RC ya aceptado: quien la emitió la vuelve a mandar con
+   `POST /empresas/{ruc}/comprobantes` y `"anulada": true` (mismo payload de la boleta).
+   No se vuelve a firmar ni pasa por SFS: queda `baja_pendiente`.
+3. En el RC de D+2 va con estado 3. La línea se copia de la que se declaró en el primer
+   RC (su `.RDI` sigue en DATA); si no está, se arma con el payload.
+
+Respuestas del POST con `anulada: true`:
+
+| Caso | Respuesta |
+|---|---|
+| La boleta todavía no entró en un resumen, o su resumen no está aceptado | 409 (reintentar más tarde) |
+| El próximo resumen saldría fuera del plazo de envío (`FACTURADOR_API_PLAZO_ENVIO_DIAS`) | 422 |
+| `anulada` en algo que no es boleta | 422 |
+| Registrada (o ya pedida antes) | 201 con `estado` `baja_pendiente` / `baja_enviada` / `baja_aceptada` |
+
+El GET de la boleta muestra desde entonces el estado de la anulación: `baja_pendiente`,
+`baja_enviada` (su RC espera a SUNAT), `baja_aceptada` o `baja_rechazada` (su RC fue
+rechazado, o venció el plazo sin enviarse; se puede volver a pedir). Son nombres nuevos a
+propósito: `anulado` ya significa "venció el plazo sin declararse". En
+`GET /empresas/{ruc}/resumenes`, cada resumen trae `anuladas` aparte de `boletas`, y el
+resultado de un resumen rechazado solo lista en `boletas` las que hay que reencolar.
+Ver `app/anulaciones.py`.
+
 ## Rechazos y soporte: dónde mirar
 
 Cuando un comprobante no sale bien, la información está en varios lugares. De lo
