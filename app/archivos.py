@@ -18,7 +18,7 @@ Dos diferencias a propósito respecto de sfs/archivos.py:
 import os
 from datetime import datetime
 
-from dominio.comprobante import _nombre_base, _linea_detalle
+from dominio.comprobante import _nombre_base, _linea_detalle, _linea_placa, _placa
 from dominio.montos import formatear_decimal, _base_e_igv
 from dominio.texto import _campo_pipe
 
@@ -26,9 +26,10 @@ from .esquemas import ComprobanteEntrada
 
 _EXT_CABECERA = {"07": "NOT", "08": "NOT"}
 _EXT_CABECERA_POR_DEFECTO = "CAB"
-_EXT_DATA = ("CAB", "NOT", "DET", "TRI", "LEY", "PAG")
+_EXT_DATA = ("CAB", "NOT", "DET", "TRI", "LEY", "PAG", "ADE")
 _TIPOS_SIN_FORMA_PAGO = {"03", "07", "08"}
 _TIPOS_NOTA = {"07", "08"}
+_TIPO_FACTURA = "01"
 
 
 def _escribir_archivo(ruta: str, contenido: str):
@@ -161,6 +162,15 @@ def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: st
 
     lineas_det = [_linea_detalle(item.model_dump()) for item in comp.items]
     _escribir_archivo(rutas["DET"], "".join(lineas_det))
+
+    # .ADE: la placa por ítem, solo en facturas (sustento de gasto del art. 37). Es
+    # opcional: sin ninguna placa no se escribe, y se borra el de un envío anterior.
+    placas = [_placa(item.placa) for item in comp.items] if tipo_comp == _TIPO_FACTURA else []
+    lineas_ade = [_linea_placa(i, p) for i, p in enumerate(placas, start=1) if p]
+    if lineas_ade:
+        _escribir_archivo(rutas["ADE"], "".join(lineas_ade))
+    else:
+        _borrar_si_existe(rutas["ADE"])
 
     return {"base": base, "igv": float(tot_igv), "total": float(tot_venta)}
 

@@ -10,6 +10,7 @@ from .fechas import formatear_fecha_hora
 # 36 igual que el resto. Guiarse por ese texto hace que el SFS rechace el archivo
 # con un mensaje que apunta justo al número equivocado.
 _COLS_DET = 36
+_COLS_ADE = 16
 
 
 def _nombre_base(ruc: str, tipo: str, num: str) -> str:
@@ -40,6 +41,28 @@ def _validar_campos_obligatorios(comp: dict) -> list:
     if comp.get("total") is None:
         faltantes.append("total")
     return faltantes
+
+
+def _placa(valor) -> str:
+    """
+    Placa como la pide SUNAT (sin guion ni espacios, en mayúsculas), o "" si no hay o no
+    parece una placa. Es un dato opcional: ante la duda se omite, no se rechaza la factura.
+    """
+    placa = re.sub(r"[\s.\-]+", "", _texto(valor)).upper()
+    valida = (re.fullmatch(r"[A-Z0-9]{5,8}", placa)
+              and re.search(r"[A-Z]", placa) and re.search(r"[0-9]", placa))
+    return placa if valida else ""
+
+
+def _linea_placa(nro_linea: int, placa: str) -> str:
+    """
+    Una línea del .ADE (adicionales de detalle, 16 columnas) con la propiedad 7000 del
+    catálogo 55. SFS la convierte en cac:Item/cac:AdditionalItemProperty del ítem
+    `nro_linea` (empieza en 1, igual que cbc:ID de la línea). "Numero" va sin tilde a
+    propósito: SFS daña los acentos, y la tilde la pone su plantilla (deploy/plantilla_placa.py).
+    """
+    campos = [str(nro_linea), "Gastos Art.37 Renta: Numero de Placa", "7000", placa]
+    return "|".join(campos + ["-"] * (_COLS_ADE - len(campos))) + "|\n"
 
 
 def _linea_detalle(item: dict) -> str:

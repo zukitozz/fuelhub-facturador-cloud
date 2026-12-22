@@ -5,7 +5,7 @@ así el adaptador de facturador_api/archivos.py pasa el payload casi tal cual, s
 una capa de traducción de nombres que solo agregaría una fuente más de bugs.
 """
 from datetime import date, datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -28,6 +28,10 @@ class Item(BaseModel):
     valor_venta: float
     igv_venta: float
     precio: float  # unitario CON IGV
+    # Placa del vehículo. SIEMPRE opcional: vacía o inválida se omite, nunca causa un
+    # 422 (ver dominio/comprobante.py:_placa). Por eso Any y no str: ni un tipo
+    # inesperado debe frenar la factura.
+    placa: Any = None
 
 
 class Referencia(BaseModel):

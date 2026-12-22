@@ -70,6 +70,7 @@ Query opcional: `?incluir=xml,cdr` agrega esos archivos a la respuesta (texto pl
 | `valor_venta` | `valor × cantidad` sin IGV, redondeado a 2 decimales |
 | `igv_venta` | IGV de la línea |
 | `precio` | precio unitario **con** IGV |
+| `placa` | opcional, solo tiene efecto en facturas. Va al XML como propiedad 7000 del ítem. Se quitan guiones y espacios; vacía o inválida se omite sin error |
 
 Las sumas de las líneas deben cuadrar con `total`, `gravadas` e `igv`. La API no lo valida y SUNAT rechaza si no cuadran (error `3103`, que **no se arregla reintentando**: hay que corregir el cálculo en el sistema que emite).
 
