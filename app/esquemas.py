@@ -32,6 +32,9 @@ class Item(BaseModel):
     # 422 (ver dominio/comprobante.py:_placa). Por eso Any y no str: ni un tipo
     # inesperado debe frenar la factura.
     placa: Any = None
+    # Código de producto SUNAT (UNSPSC, 8 dígitos). Opcional con el mismo criterio que
+    # placa: ver dominio/comprobante.py:_codigo_sunat.
+    codigo_sunat: Any = None
 
 
 class Referencia(BaseModel):

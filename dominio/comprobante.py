@@ -65,6 +65,16 @@ def _linea_placa(nro_linea: int, placa: str) -> str:
     return "|".join(campos + ["-"] * (_COLS_ADE - len(campos))) + "|\n"
 
 
+def _codigo_sunat(valor) -> str:
+    """
+    Código de producto SUNAT (catálogo 25, UNSPSC) o "-" si no hay o no tiene 8 dígitos.
+    Los terminados en 0000 son segmentos o familias, no productos: SUNAT los observa
+    (4337). Es opcional: ante la duda se omite, no se rechaza el comprobante.
+    """
+    codigo = _texto(valor)
+    return codigo if re.fullmatch(r"[0-9]{8}", codigo) and not codigo.endswith("0000") else "-"
+
+
 def _linea_detalle(item: dict) -> str:
     """Una línea del archivo .det: las 36 columnas en el orden que lee el SFS."""
     # La cantidad NO se redondea a 2 decimales: ver formatear_cantidad.
@@ -80,7 +90,7 @@ def _linea_detalle(item: dict) -> str:
         _campo_pipe(item.get("medida"), "NIU"),
         cant,
         _campo_pipe(item.get("codigo_producto"), "-"),
-        "-",
+        _codigo_sunat(item.get("codigo_sunat")),
         _campo_pipe(item.get("descripcion"), "ITEM"),
         f"{v_unit:.6f}",
         f"{igv_it:.2f}", "1000", f"{igv_it:.2f}", f"{v_vta:.2f}", "IGV", "VAT", "10", "18.00",
