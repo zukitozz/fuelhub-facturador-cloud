@@ -89,6 +89,12 @@ class Empresa:
         return os.path.join(self.rpta_dir, "procesados")
 
     @property
+    def frio_dir(self) -> str:
+        """Donde deploy/mantenimiento_diario.py empaqueta el CDR pasados unos días,
+        antes de borrarlo en serio."""
+        return os.path.join(self.ruta_base, "archivo_frio")
+
+    @property
     def bd_path(self) -> str:
         return os.path.join(self.ruta_base, "bd", "BDFacturador.db")
 

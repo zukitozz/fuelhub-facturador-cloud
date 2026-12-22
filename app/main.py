@@ -93,7 +93,8 @@ def _adjuntos(empresa, ruc: str, tipo: str, numero: str, ind_situ: str, pedido: 
     lo demás, None. Ambos en texto plano."""
     xml = (consultas.obtener_xml_firmado(empresa.firma_dir, ruc, tipo, numero)
            if "xml" in pedido and estados.firmado(ind_situ) else None)
-    cdr = (consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, tipo, numero)
+    cdr = (consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, tipo, numero,
+                                     frio_dir=empresa.frio_dir)
            if "cdr" in pedido and ind_situ in consultas._ESTADOS_CON_CDR else None)
     return xml, cdr
 

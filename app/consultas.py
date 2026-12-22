@@ -9,10 +9,13 @@ el daemon actual ya lo hace así en producción (ver sfs/bd.py), con conexiones 
 solo lectura y consultas puntuales por clave primaria — no hay nada nuevo de riesgo
 acá, solo la misma receta ya probada, parametrizada por empresa.
 """
+import io
 import os
 import sqlite3
+import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from contextlib import closing
 
 from dominio.comprobante import _nombre_base
@@ -235,13 +238,38 @@ def obtener_xml_firmado(firma_dir: str, ruc: str, tipo: str, numero: str) -> str
     return contenido.decode("utf-8", errors="replace")
 
 
-def obtener_cdr_xml(rpta_dir: str, procesados_dir: str, ruc: str, tipo: str, numero: str) -> str | None:
+def _xml_de_zip(origen) -> str | None:
+    """El XML que trae el .zip de un CDR (ruta o archivo abierto), o None si no
+    hay uno bien formado."""
+    with zipfile.ZipFile(origen) as z:
+        xmls = [n for n in z.namelist() if n.lower().endswith(".xml")]
+        if not xmls:
+            return None
+        contenido = z.read(xmls[0])
+        ET.fromstring(contenido)  # valida que sea XML bien formado antes de devolverlo
+        return contenido.decode("utf-8", errors="replace")
+
+
+def _cdr_en_frio(frio_dir: str, ruc: str, tipo: str, numero: str) -> str | None:
+    """El CDR dentro del .tar.gz que arma deploy/mantenimiento_diario.py."""
+    ruta = os.path.join(frio_dir, f"{ruc}-{tipo}-{numero}.tar.gz")
+    try:
+        with tarfile.open(ruta, "r:gz") as tar:
+            archivo = tar.extractfile(f"R{ruc}-{tipo}-{numero}.zip")
+            return _xml_de_zip(io.BytesIO(archivo.read())) if archivo else None
+    except (OSError, EOFError, KeyError, tarfile.TarError, zlib.error, zipfile.BadZipFile, ET.ParseError):
+        return None
+
+
+def obtener_cdr_xml(rpta_dir: str, procesados_dir: str, ruc: str, tipo: str, numero: str,
+                    frio_dir: str | None = None) -> str | None:
     """
     XML de la respuesta de SUNAT (el CDR), como texto, o None si todavía no está.
 
     Busca primero en procesados/ (donde el barrido del daemon archiva los CDR ya
     procesados) y después en RPTA/ directo (recién descargado, antes de archivar) —
-    mismo orden que sfs/bd.py:_veredicto_archivado.
+    mismo orden que sfs/bd.py:_veredicto_archivado. Con frio_dir, si no está en
+    ninguna de las dos, lo busca también entre lo archivado (ver _cdr_en_frio).
     """
     nombre = f"R{ruc}-{tipo}-{numero}.zip"
     for carpeta in (procesados_dir, rpta_dir):
@@ -249,15 +277,11 @@ def obtener_cdr_xml(rpta_dir: str, procesados_dir: str, ruc: str, tipo: str, num
         try:
             if os.path.getsize(ruta) == 0:
                 continue
-            with zipfile.ZipFile(ruta) as z:
-                xmls = [n for n in z.namelist() if n.lower().endswith(".xml")]
-                if not xmls:
-                    continue
-                contenido = z.read(xmls[0])
-                ET.fromstring(contenido)  # valida que sea XML bien formado antes de devolverlo
-                return contenido.decode("utf-8", errors="replace")
+            contenido = _xml_de_zip(ruta)
+            if contenido:
+                return contenido
         except OSError:
             continue
         except (zipfile.BadZipFile, ET.ParseError):
             continue
-    return None
+    return _cdr_en_frio(frio_dir, ruc, tipo, numero) if frio_dir else None

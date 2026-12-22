@@ -192,6 +192,26 @@ print("5. Estado con CDR ->", r.status_code, r.json())
 assert r.status_code == 200
 assert "ACEPTADO" in r.json()["cdr"]
 
+# 5b) El mantenimiento diario ya lo pasó a archivo_frio/: el CDR se sigue entregando;
+# si el .tar.gz está dañado o ya se borró, cdr es null y la consulta no falla.
+import tarfile
+frio_dir = os.path.join(base, "archivo_frio")
+os.makedirs(frio_dir, exist_ok=True)
+frio_path = os.path.join(frio_dir, f"{RUC}-01-F002-000002.tar.gz")
+with tarfile.open(frio_path, "w:gz") as tar:
+    tar.add(zip_path, arcname=os.path.basename(zip_path))
+os.remove(zip_path)
+r = client.get(f"/empresas/{RUC}/comprobantes/01-F002-000002")
+print("5b. Estado con CDR archivado ->", r.status_code)
+assert r.status_code == 200 and "ACEPTADO" in r.json()["cdr"]
+with open(frio_path, "r+b") as fh:
+    fh.truncate(40)
+r = client.get(f"/empresas/{RUC}/comprobantes/01-F002-000002")
+assert r.status_code == 200 and r.json()["cdr"] is None
+os.remove(frio_path)
+r = client.get(f"/empresas/{RUC}/comprobantes/01-F002-000002")
+assert r.status_code == 200 and r.json()["cdr"] is None
+
 # 6) Resumen diario: una boleta de AYER, generada pero nunca enviada sola (como
 # haría de verdad sfs_cliente.generar), debe entrar al resumen. Se mockea
 # sfs_cliente.generar (para escribir el .CAB real sin tocar red) y luego
