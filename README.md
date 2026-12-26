@@ -151,10 +151,12 @@ ejemplo). **En producción es obligatorio apuntarla fuera del repo** — ver
 Ver [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml): cada push a
 `main` corre las pruebas y, si pasan, hace SSH al servidor y corre `git fetch &&
 git reset --hard origin/main && pip install -r requirements.txt && pm2 restart
-facturador-api`. Requiere los secrets de repo `SSH_HOST`, `SSH_USER` y `SSH_KEY`
-(ver sección de configuración abajo).
+facturador-api`, en los dos servidores. Requiere los secrets de repo `SSH_USER` y
+`SSH_KEY` (ver sección de configuración abajo).
 
-**Producción actual:** `https://facturador.peru-hub.com` (Caddy gestiona el
+**Producción actual:** dos servidores homólogos, con las mismas rutas, reglas y código:
+`https://facturador.peru-hub.com` (grifos) y `https://facturador-clientes.peru-hub.com`
+(demás clientes). Toda regla o cambio se aplica en ambos (Caddy gestiona el
 certificado TLS solo, vía `/etc/caddy/Caddyfile` en el servidor — no vive en este
 repo porque es configuración del servidor, no de la app).
 
@@ -175,7 +177,6 @@ repo porque es configuración del servidor, no de la app).
    PM2 intenta correr `uvicorn` con Node.js y falla con `SyntaxError: Unexpected
    identifier` (pasó de verdad la primera vez).
 2. En GitHub: Settings → Secrets and variables → Actions, agregar:
-   - `SSH_HOST`: la IP pública del servidor.
    - `SSH_USER`: `ubuntu`.
    - `SSH_KEY`: el contenido completo del `.pem` (la misma llave que usas para
      conectarte por SSH/SCP hoy).

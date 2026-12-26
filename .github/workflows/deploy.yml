@@ -22,14 +22,22 @@ jobs:
       - run: python pruebas/test_guias.py
       - run: python pruebas/test_seguridad.py
 
+  # Los dos servidores son homólogos: todo cambio llega a ambos. fail-fast en false para
+  # que un servidor caído no impida actualizar el otro (la corrida igual queda en rojo).
   desplegar:
     needs: pruebas
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        servidor:
+          - facturador.peru-hub.com           # grifos
+          - facturador-clientes.peru-hub.com  # demás clientes
     steps:
       - name: Conectar por SSH y actualizar
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: ${{ secrets.SSH_HOST }}
+          host: ${{ matrix.servidor }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
           script: |
@@ -39,3 +47,5 @@ jobs:
             git reset --hard origin/main
             .venv/bin/pip install -r requirements.txt
             pm2 restart facturador-api
+            for i in $(seq 15); do curl -sf -m 3 http://localhost:8000/salud && exit 0; sleep 2; done
+            echo "facturador-api no responde tras el reinicio" >&2; exit 1
