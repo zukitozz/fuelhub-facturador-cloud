@@ -90,7 +90,8 @@ for cab in ({}, {"X-API-Key": "fh_inventada"}, {"X-API-Key": clave_a}, {"Authori
     assert r.status_code == 201 and r.json()["estado"] == "aceptado", (cab, r.status_code, r.text)
     r = client.get(f"/empresas/{DEMO}/comprobantes/03-B001-000001", headers=cab)
     assert r.status_code == 200 and r.json()["estado"] == "aceptado", (cab, r.status_code, r.text)
-    assert client.post(f"/empresas/{A}/comprobantes", json=boleta, headers=cab).status_code in (401, 403) or cab.get("X-API-Key") == clave_a
+    if cab.get("X-API-Key") != clave_a:  # con su propia clave sí pasaría, y escribiría en la carpeta del SFS
+        assert client.post(f"/empresas/{A}/comprobantes", json=boleta, headers=cab).status_code == 401
 assert get(A) == 401 and get(A, "fh_inventada") == 401 and get(B, clave_a) == 403
 
 # 6. Un archivo roto no abre ni tumba la API: se conserva lo último bueno.
