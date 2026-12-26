@@ -76,6 +76,23 @@ datos["exigir_rucs"] = []; datos["exigir"] = True; escribir(datos)
 assert get(A) == 401 and get(B) == 401 and get(B, clave_todos) == 404
 assert client.get("/salud").status_code == 200
 
+# 5b. El RUC de pruebas se atiende siempre: sin clave, con una inventada o con la de otro RUC, y
+# aunque esté en exigir_rucs. Los RUC reales siguen bloqueados.
+DEMO = "20000000001"
+datos["exigir_rucs"] = [DEMO]; escribir(datos)
+boleta = {
+    "numeracion_comprobante": "B001-000001", "tipo_comprobante": "03", "fecha_emision": "2026-12-26T10:00:00",
+    "total": 118, "gravadas": 100, "igv": 18,
+    "items": [{"descripcion": "X", "valor": 100, "valor_venta": 100, "igv_venta": 18, "precio": 118}],
+}
+for cab in ({}, {"X-API-Key": "fh_inventada"}, {"X-API-Key": clave_a}, {"Authorization": "Bearer fh_mala"}):
+    r = client.post(f"/empresas/{DEMO}/comprobantes", json=boleta, headers=cab)
+    assert r.status_code == 201 and r.json()["estado"] == "aceptado", (cab, r.status_code, r.text)
+    r = client.get(f"/empresas/{DEMO}/comprobantes/03-B001-000001", headers=cab)
+    assert r.status_code == 200 and r.json()["estado"] == "aceptado", (cab, r.status_code, r.text)
+    assert client.post(f"/empresas/{A}/comprobantes", json=boleta, headers=cab).status_code in (401, 403) or cab.get("X-API-Key") == clave_a
+assert get(A) == 401 and get(A, "fh_inventada") == 401 and get(B, clave_a) == 403
+
 # 6. Un archivo roto no abre ni tumba la API: se conserva lo último bueno.
 with open(RUTA, "w", encoding="utf-8") as fh:
     fh.write("claves: [\n")

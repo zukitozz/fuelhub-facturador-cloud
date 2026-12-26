@@ -21,6 +21,9 @@ Archivo (api_keys.yaml, junto a empresas.yaml, o FACTURADOR_API_KEYS_YAML):
       hash: <sha256 hex de la clave>     # la clave en claro nunca se guarda
       rucs: ["20609785269"]              # o "*" para todos
 
+El RUC de pruebas (app/simulado.py) queda fuera de todo esto: se atiende con cualquier clave o sin
+clave, aunque `exigir` esté activo. No tiene datos ni llega a SUNAT.
+
 Se genera con `python -m app.claves nueva --nombre X --rucs 2060…,2010…`.
 El archivo se relee cuando cambia (sin reiniciar el servicio).
 """
@@ -34,7 +37,7 @@ import yaml
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import APIKeyHeader
 
-from . import configuracion
+from . import configuracion, simulado
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +106,8 @@ async def autorizar(request: Request, clave: str | None = Depends(_cabecera)) ->
     ruc = request.path_params.get("ruc")
     if not ruc:
         return  # /salud, /docs: no manejan datos de una empresa
+    if simulado.es_simulado(ruc):
+        return  # RUC de pruebas: abierto a propósito, con cualquier clave o sin ella
     datos = _datos()
 
     if clave:
