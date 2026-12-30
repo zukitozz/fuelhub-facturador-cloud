@@ -15,12 +15,16 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements-dev.txt
-      - run: python pruebas/test_facturador_api.py
-      - run: python pruebas/test_mantenimiento.py
-      - run: python pruebas/test_reintentos.py
-      - run: python pruebas/test_resumen_automatico.py
-      - run: python pruebas/test_guias.py
-      - run: python pruebas/test_seguridad.py
+      # Todas, sin lista que mantener. Corre las demás aunque una falle, y falla si falló alguna.
+      - name: Pruebas
+        run: |
+          fallo=0
+          for prueba in pruebas/test_*.py; do
+            echo "::group::$prueba"
+            python "$prueba" || { fallo=1; echo "::error::falló $prueba"; }
+            echo "::endgroup::"
+          done
+          exit $fallo
 
   # Los dos servidores son homólogos: todo cambio llega a ambos. fail-fast en false para
   # que un servidor caído no impida actualizar el otro (la corrida igual queda en rojo).

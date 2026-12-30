@@ -17,6 +17,7 @@ import app.main as main_mod
 import app.ciclo as ciclo_mod
 import app.reintentos as reintentos
 import app.sfs_cliente as sfs_cliente
+import app.verificaciones as verificaciones
 from app import archivos
 import app.rechazos as rechazos_mod
 
@@ -43,6 +44,8 @@ reintentos.INTENTOS_POR_RONDA, reintentos.RONDAS = 2, 2
 reintentos.ESPERA_ENTRE_INTENTOS_SEG, reintentos.PAUSA_ENTRE_RONDAS_SEG = 10, 1000
 reloj = [1_000_000]
 reintentos._ahora = lambda: reloj[0]
+verificaciones._ahora = lambda: reloj[0]
+verificaciones.ESPERAS_SEG = (10,)
 
 
 def doc(tipo, numero, ind_situ, obse="-"):
@@ -95,6 +98,7 @@ DEFINITIVO = "3103 - Error en la linea: 1 Tributo: 1000, MontoTributoCalculado: 
 
 
 def ciclo():
+    verificaciones.nuevo_ciclo()
     reintentos.observar(empresa)
     reintentos.observar_resumenes(empresa)
     return reintentos.procesar_vencidos(empresa)

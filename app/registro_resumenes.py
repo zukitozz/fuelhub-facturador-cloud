@@ -14,10 +14,13 @@ tiene una línea por boleta (ver reconstruir()).
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
 from contextlib import closing
+
+from . import consultas, ticket_resumen
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +78,64 @@ def listar(ruc: str, desde_epoch: int | None = None, limite: int = 100) -> list[
     return filas
 
 
-def rc_de_boleta(ruc: str, numero: str) -> str | None:
-    filas = _consultar("SELECT numeracion_rc FROM boletas_resumen WHERE ruc=? AND numero=?", (ruc, numero))
-    return filas[0]["numeracion_rc"] if filas else None
+# Qué dice el conjunto de resúmenes que llevaron una boleta (ver declaraciones).
+ACEPTADA, EN_PROCESO, RECHAZADA = "aceptada", "en_proceso", "rechazada"
+_PRIORIDAD = {ACEPTADA: 3, EN_PROCESO: 2, RECHAZADA: 1}
+
+
+def _situacion_rc(empresa, numeracion_rc: str) -> str | None:
+    """
+    Cómo quedó un resumen: ACEPTADA, EN_PROCESO, RECHAZADA, o None si no llegó a salir ('01'/'02').
+    El CDR manda sobre el estado de SFS: ticket_resumen cierra en '03' tanto un resumen
+    aceptado como uno rechazado. Sin fila en SFS no se sabe cómo terminó: cuenta como en
+    proceso, para no declarar dos veces.
+    """
+    ruc = empresa.ruc
+    cdr = consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, "RC", numeracion_rc)
+    codigo = re.search(r"<(?:\w+:)?ResponseCode[^>]*>\s*(\d+)\s*<", cdr or "")
+    if codigo:
+        # 0: aceptado; 4000 en adelante: aceptado con observaciones; el resto, rechazo.
+        return ACEPTADA if int(codigo.group(1)) == 0 or int(codigo.group(1)) >= 4000 else RECHAZADA
+    fila = consultas.consultar_estado(empresa.bd_path, ruc, "RC", numeracion_rc)
+    if fila is None:
+        return EN_PROCESO
+    if fila["ind_situ"] in consultas._ESTADOS_CON_CDR:
+        return ACEPTADA
+    if fila["ind_situ"] in ("01", "02"):
+        return None
+    if fila["ind_situ"] in ("05", "06", "10"):
+        # Con ticket SUNAT lo recibió y falta su veredicto, aunque SFS lo dé por fallido.
+        return EN_PROCESO if ticket_resumen._obtener_ticket(empresa.bd_path, ruc, numeracion_rc) else RECHAZADA
+    return EN_PROCESO
+
+
+def declaraciones(empresa, numeros: list[str]) -> dict[str, tuple[str, str]]:
+    """
+    {boleta: (situación, RC)} de las que constan en algún resumen. Una boleta puede haber
+    ido en varios (el primero falló y se volvió a declarar): se miran todos y gana el
+    aceptado, luego el que está en proceso y al final el rechazado; a igualdad, el último.
+    """
+    buscadas = set(numeros)
+    if not buscadas:
+        return {}
+    sql, parametros = "SELECT numeracion_rc, boletas FROM resumenes_enviados WHERE ruc=?", [empresa.ruc]
+    if len(buscadas) == 1:
+        sql += " AND instr(boletas, ?) > 0"
+        parametros.append(json.dumps(numeros[0]))
+    mejores: dict[str, tuple[str, str]] = {}
+    for fila in _consultar(sql + " ORDER BY enviado_en DESC, numeracion_rc DESC", tuple(parametros)):
+        suyas = buscadas.intersection(json.loads(fila["boletas"]))
+        situacion = _situacion_rc(empresa, fila["numeracion_rc"]) if suyas else None
+        if situacion is None:
+            continue
+        for numero in suyas:
+            if numero not in mejores or _PRIORIDAD[situacion] > _PRIORIDAD[mejores[numero][0]]:
+                mejores[numero] = (situacion, fila["numeracion_rc"])
+    return mejores
+
+
+def declaracion(empresa, numero: str) -> tuple[str, str] | None:
+    return declaraciones(empresa, [numero]).get(numero)
 
 
 def existe(ruc: str, numeracion_rc: str) -> bool:

@@ -52,20 +52,11 @@ def _borrar_si_existe(ruta: str):
         pass
 
 
-def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: str) -> dict:
-    """
-    Escribe los 5 archivos en data_dir. Devuelve {"base", "igv", "total"}:
-    - "base" (<ruc>-<tipo>-<serie>-<correlativo>) es el NOM_ARCH que usa SFS —
-      para después consultar su estado por sfs_cliente/consultas.
-    - "igv"/"total" son los montos que de verdad quedaron escritos (si no
-      vinieron en el request, se calculan acá) — el caller los necesita tal
-      cual para armar el QR (ver app/qr.py), que debe coincidir con lo firmado.
-    """
+def validar(comp: ComprobanteEntrada) -> None:
+    """ValueError si el dato no se puede emitir. No escribe nada."""
     tipo_comp = comp.tipo_comprobante  # ya normalizado a código por el validator
-    num_comp = comp.numeracion_comprobante
-    es_nota = tipo_comp in _TIPOS_NOTA
 
-    if es_nota:
+    if tipo_comp in _TIPOS_NOTA:
         ref = comp.referencia
         if ref is None:
             raise ValueError("Una nota de crédito/débito requiere 'referencia'.")
@@ -100,6 +91,34 @@ def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: st
                 "(tipo_documento '4'), con número distinto de 0."
             )
 
+
+def totales(comp: ComprobanteEntrada) -> tuple:
+    """(gravadas, igv, total) que se declaran, calculando lo que no vino.
+
+    Sin gravadas/igv se asume todo gravado al 18% — mismo criterio que
+    dominio/montos.py:_base_e_igv (ver su docstring: es lo que corresponde salvo que haya
+    ítems exonerados/gratuitos, que necesitarían el tipo de afectación, no soportado acá)."""
+    if comp.gravadas is not None and comp.igv is not None:
+        gravadas, igv = comp.gravadas, comp.igv
+    else:
+        gravadas, igv = _base_e_igv(comp.total)
+    return formatear_decimal(gravadas), formatear_decimal(igv), formatear_decimal(comp.total)
+
+
+def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: str) -> dict:
+    """
+    Escribe los 5 archivos en data_dir. Devuelve {"base", "igv", "total"}:
+    - "base" (<ruc>-<tipo>-<serie>-<correlativo>) es el NOM_ARCH que usa SFS —
+      para después consultar su estado por sfs_cliente/consultas.
+    - "igv"/"total" son los montos que de verdad quedaron escritos (si no
+      vinieron en el request, se calculan acá) — el caller los necesita tal
+      cual para armar el QR (ver app/qr.py), que debe coincidir con lo firmado.
+    """
+    validar(comp)
+    tipo_comp = comp.tipo_comprobante  # ya normalizado a código por el validator
+    num_comp = comp.numeracion_comprobante
+    es_nota = tipo_comp in _TIPOS_NOTA
+
     base = _nombre_base(ruc_emisor, tipo_comp, num_comp)
     os.makedirs(data_dir, exist_ok=True)
     ext_cab = _EXT_CABECERA.get(tipo_comp, _EXT_CABECERA_POR_DEFECTO)
@@ -114,19 +133,8 @@ def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: st
     fecha_str = comp.fecha_emision.strftime("%Y-%m-%d")
     hora_str = comp.fecha_emision.strftime("%H:%M:%S")
 
-    tot_venta = formatear_decimal(comp.total)
-    # Si no mandan gravadas/igv por separado, se asume todo gravado al 18% —
-    # mismo criterio que dominio/montos.py:_base_e_igv (ver su docstring: es lo
-    # que corresponde salvo que haya ítems exonerados/gratuitos, que necesitarían
-    # el tipo de afectación, no soportado todavía acá).
-    if comp.gravadas is not None and comp.igv is not None:
-        tot_grav = formatear_decimal(comp.gravadas)
-        tot_igv = formatear_decimal(comp.igv)
-    else:
-        base_calc, igv_calc = _base_e_igv(comp.total)
-        tot_grav, tot_igv = formatear_decimal(base_calc), formatear_decimal(igv_calc)
-
-    totales = (
+    tot_grav, tot_igv, tot_venta = totales(comp)
+    linea_totales = (
         f"{tot_igv:.2f}|{tot_grav:.2f}|{tot_venta:.2f}|"
         f"0.00|0.00|0.00|{tot_venta:.2f}|2.1|2.0|\n"
     )
@@ -140,7 +148,7 @@ def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: st
         _escribir_archivo(rutas["NOT"],
             f"0101|{fecha_str}|{hora_str}|0000|{tipo_doc_rec}|{num_doc_rec}|"
             f"{razon_social}|{moneda}|{cod_motivo}|{des_motivo}|{tip_afectado}|{num_afectado}|"
-            + totales
+            + linea_totales
         )
         # Un .CAB sobrante haría que SFS tome la nota por una factura/boleta (SFS
         # reconoce el tipo por la extensión de la cabecera, no por el contenido).
@@ -148,7 +156,7 @@ def escribir_comprobante(comp: ComprobanteEntrada, ruc_emisor: str, data_dir: st
     else:
         _escribir_archivo(rutas["CAB"],
             f"0101|{fecha_str}|{hora_str}|-|0000|{tipo_doc_rec}|{num_doc_rec}|"
-            f"{razon_social}|{moneda}|" + totales
+            f"{razon_social}|{moneda}|" + linea_totales
         )
         _borrar_si_existe(rutas["NOT"])
 

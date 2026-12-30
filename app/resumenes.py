@@ -46,7 +46,22 @@ class SinPendientes(Exception):
     """No hay boletas de días anteriores (ni anulaciones) listas para resumir."""
 
 
-def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
+def descartar_declaradas(empresa, ruc: str) -> list[str]:
+    """Saca de la bandeja las boletas pendientes que ya van en un resumen aceptado o en
+    proceso (la estación repitió el POST de una ya declarada): no se declaran dos veces."""
+    pendientes = consultas.boletas_pendientes_resumen(empresa.bd_path, ruc)
+    declaradas = [n for n, (situacion, _) in registro_resumenes.declaraciones(empresa, pendientes).items()
+                  if situacion in (registro_resumenes.ACEPTADA, registro_resumenes.EN_PROCESO)]
+    for numero in declaradas:
+        archivos.limpiar_boleta(empresa.data_dir, ruc, numero)
+        consultas.eliminar_documento(empresa.bd_path, ruc, "03", numero)
+        logger.warning("%s 03-%s: ya declarada en otro resumen; se saca de los pendientes.", ruc, numero)
+    return declaradas
+
+
+def armar_y_enviar_resumen(empresa, ruc: str, omitir_fechas: frozenset | set = frozenset()) -> dict:
+    """Declara la fecha pendiente más antigua que no esté en `omitir_fechas` (las que ya
+    fallaron en esta corrida). Un SfsDocumento sale con `fecha_referencia`, para omitirla."""
     hoy = datetime.now(_LIMA).date()
     fecha_rc = hoy.strftime("%Y%m%d")
 
@@ -57,6 +72,7 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
             "antes de forzar otro."
         )
 
+    descartar_declaradas(empresa, ruc)
     pendientes = consultas.boletas_pendientes_resumen(empresa.bd_path, ruc)
     candidatas = []
     for numero in pendientes:
@@ -81,6 +97,7 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
     # fecha de referencia.
     for anulada in anulaciones.pendientes(ruc, hoy):
         candidatas.append((date.fromisoformat(anulada["fecha_emision"]), anulada))
+    candidatas = [c for c in candidatas if c[0] not in omitir_fechas]
 
     if not candidatas:
         raise SinPendientes()
@@ -102,15 +119,23 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
         lineas_trd.append(_linea_trd(i, boleta))
     archivos.escribir_resumen(empresa.data_dir, ruc, numeracion_rc, lineas_rdi, lineas_trd)
 
-    fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, "RC", numeracion_rc, bd_path=empresa.bd_path)
+    nuevas = [b["numeracion_comprobante"] for b in boletas if not b.get("anulacion")]
+    anuladas = [b["numeracion_comprobante"] for b in boletas if b.get("anulacion")]
+    try:
+        fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, "RC", numeracion_rc, bd_path=empresa.bd_path)
+    except sfs_cliente.SfsError as e:
+        # Si alcanzó a salir, SFS lo pasará a enviado más tarde: con el registro, la próxima
+        # corrida verá que estas boletas ya van en él (descartar_declaradas).
+        if e.envio_intentado and consultas.consultar_estado(empresa.bd_path, ruc, "RC", numeracion_rc):
+            registro_resumenes.guardar(ruc, numeracion_rc, dia.isoformat(), nuevas)
+        e.fecha_referencia = dia
+        raise
 
     # Una vez que el RC quedó firmado (ind_situ pasó de '01'/'06'), las boletas ya
     # están declaradas DENTRO de su XML — se consumen sin importar si SUNAT ya
     # confirmó el envío o sigue resolviendo el ticket (el resumen es asíncrono,
     # ver sfs_cliente.generar_y_enviar), porque reintentarlas sueltas después
     # sería declararlas dos veces.
-    nuevas = [b["numeracion_comprobante"] for b in boletas if not b.get("anulacion")]
-    anuladas = [b["numeracion_comprobante"] for b in boletas if b.get("anulacion")]
     if fila.get("ind_situ") not in ("01", "06"):
         for numero in nuevas:
             archivos.limpiar_boleta(empresa.data_dir, ruc, numero)
@@ -130,6 +155,7 @@ def armar_y_enviar_resumen(empresa, ruc: str) -> dict:
     codigo_error = rechazos.extraer_codigo(des_obse) if estado in rechazos.ESTADOS_RECHAZO else None
     return {
         "numeracion_rc": numeracion_rc,
+        "fecha_referencia": dia.isoformat(),
         "cantidad_boletas": len(nuevas),
         # Cuáles entraron: si el resumen se rechaza o SUNAT observa boletas, quien llama
         # necesita saber a cuáles marcar/reencolar (el RC ya no guarda esa relación).

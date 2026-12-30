@@ -23,6 +23,11 @@ base = tempfile.mkdtemp()
 # El registro de rechazos (app/rechazos.py) escribe aparte: que las pruebas no
 # ensucien el rechazos.jsonl real del repo.
 os.environ["FACTURADOR_API_RECHAZOS_LOG"] = os.path.join(base, "rechazos.jsonl")
+os.environ["FACTURADOR_API_REINTENTOS_BD"] = os.path.join(base, "reintentos.db")
+# Estas pruebas usan fechas fijas de octubre de 2026: el plazo de envío, que se prueba en
+# test_cola_trabada.py, no debe anularlas.
+import app.reintentos as reintentos_mod
+reintentos_mod.PLAZO_ENVIO_DIAS = reintentos_mod.PLAZO_BOLETA_DIAS = 100_000
 data_dir = os.path.join(base, "sunat_archivos", "sfs", "DATA")
 rpta_dir = os.path.join(base, "sunat_archivos", "sfs", "RPTA")
 procesados_dir = os.path.join(rpta_dir, "procesados")
@@ -103,7 +108,8 @@ assert r.status_code == 201
 # hash/qr quedan None acá: "11" ya cuenta como firmado, pero no existe ningún
 # XML real en FIRMA/ en esta prueba (se cubre aparte en 3c, con un XML de verdad).
 assert r.json() == {"codigo": "01-F002-000002", "estado": "aceptado", "des_obse": "-", "hash": None, "qr": None,
-                    "codigo_error": None, "descripcion_error": None, "xml": None, "cdr": None}
+                    "codigo_error": None, "descripcion_error": None, "xml": None, "cdr": None,
+                    "reintentar_despues_seg": None}
 
 archivos_escritos = sorted(os.listdir(data_dir))
 print("   archivos en DATA:", archivos_escritos)
@@ -129,7 +135,8 @@ r = client.post(f"/empresas/{RUC}/comprobantes", json={
 print("3b. Boleta -> solo generar(), nunca enviar ->", r.status_code, r.json())
 assert r.status_code == 201
 assert r.json() == {"codigo": "03-B001-000001", "estado": "generado", "des_obse": "-", "hash": None, "qr": None,
-                    "codigo_error": None, "descripcion_error": None, "xml": None, "cdr": None}
+                    "codigo_error": None, "descripcion_error": None, "xml": None, "cdr": None,
+                    "reintentar_despues_seg": None}
 
 # 3c) hash/qr SÍ se arman cuando ya existe un XML real en FIRMA/ (como lo deja
 # SFS de verdad al firmar) — acá no se mockea nada de lectura de archivos, se
@@ -360,9 +367,9 @@ print("9a. Corte pero SUNAT ya lo tiene ->", r.status_code, r.json()["estado"])
 assert r.status_code == 201 and r.json()["estado"] == "enviado"
 assert llamadas == [("01", "F002", "000010", "02/10/2026", 1.0)], llamadas
 ci.consultar_comprobante = _falso(ci.NO_EXISTE)
-r = client.post(f"/empresas/{RUC}/comprobantes", json=cuerpo9)
+r = client.post(f"/empresas/{RUC}/comprobantes", json=dict(cuerpo9, numeracion_comprobante="F002-000012"))
 print("9b. Corte y SUNAT no lo tiene ->", r.status_code)
-assert r.status_code == 502
+assert r.status_code == 503 and r.json()["codigo"] == "SERVICIO_NO_DISPONIBLE" and r.headers["retry-after"] == "300"
 _ruta_orig = configuracion._RUTA_EMPRESAS
 configuracion._RUTA_EMPRESAS = os.path.join(base, "no_existe.yaml")
 assert configuracion.credenciales_consulta(empresa_fake) is None
@@ -614,13 +621,14 @@ assert r.status_code == 201
 assert r.json()["estado"] == "aceptado"
 assert enviados[-1] == ("F002-000022", None)
 
-# 12d) Error ('06') y SUNAT no pudo confirmar: ante la duda NO se reenvía (502).
+# 12d) Error ('06') y SUNAT no pudo confirmar: ante la duda NO se reenvía.
 _doc("01", "F002-000023", "06", "No se pudo enviar el comprobante")
 ci.consultar_comprobante = _falso(ci.DESCONOCIDO)
 n_antes = len(enviados)
 r = client.post(f"/empresas/{RUC}/comprobantes", json=_cuerpo("F002-000023"))
 print("12d. Error y SUNAT sin confirmar ->", r.status_code)
-assert r.status_code == 502
+assert r.status_code == 201 and (r.json()["estado"], r.json()["codigo_error"]) == ("error", "NO_VERIFICABLE")
+assert r.json()["reintentar_despues_seg"] == 900
 assert len(enviados) == n_antes
 assert _hay_doc("F002-000023") == ("06",)
 
@@ -679,11 +687,11 @@ r = client.post(f"/empresas/{RUC}/comprobantes", json=_cuerpo("F002-000028"))
 assert r.status_code == 201 and r.json()["estado"] == "enviado", r.text
 assert len(enviados) == n_antes and _hay_doc("F002-000028") == ("05",)
 
-# 12k) '05' de rechazo y SUNAT sin confirmar: ante la duda, 502 y no se reenvía.
+# 12k) '05' de rechazo y SUNAT sin confirmar: ante la duda no se reenvía.
 _doc("01", "F002-000029", "05", _RECHAZO_3270)
 ci.consultar_comprobante = _falso(ci.DESCONOCIDO)
 r = client.post(f"/empresas/{RUC}/comprobantes", json=_cuerpo("F002-000029"))
-assert r.status_code == 502 and _hay_doc("F002-000029") == ("05",)
+assert r.json()["codigo_error"] == "NO_VERIFICABLE" and _hay_doc("F002-000029") == ("05",)
 ci.consultar_comprobante = _ci_original
 print("12. Reintentos: rechazado y error se reenvían; aceptado nunca; ante la duda no OK")
 

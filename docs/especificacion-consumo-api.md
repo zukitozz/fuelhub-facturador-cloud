@@ -17,7 +17,7 @@ Desde esta versión el servicio **ya no depende de que quien emite vuelva a llam
 | **Resumen diario de boletas** | Todos los días a las 00:10 (hora de Lima), por empresa | **Dejar de llamar a `POST /resumenes-diarios`** y de depender de su respuesta (sección 3) |
 | **Cierre del resumen** (ticket de SUNAT) | Cada 2 minutos hasta que SUNAT responda | Ya no hay que consultar el resumen para cerrarlo |
 | **Reintento de comprobantes** que fallaron por un corte de SUNAT o de red | 5 intentos cada 10 min, pausa de 1 día, hasta 3 días | No hace falta reenviar a mano esos casos (sección 4) |
-| **Anulación por plazo** (3 días) | Si SUNAT no lo recibió en 3 días desde la emisión | El comprobante pasa a `anulado`; hay que emitir uno nuevo (sección 4) |
+| **Anulación por plazo** | Si SUNAT no lo recibió en 3 días desde la emisión (facturas y notas) o 7 (boletas) | El comprobante pasa a `anulado`; hay que emitir uno nuevo (sección 4) |
 
 Si ya tenían integrado el servicio, revisen la sección 3 (cambia dónde se ve la boleta ya declarada) y la 5 (consultas nuevas).
 
@@ -28,9 +28,9 @@ Si ya tenían integrado el servicio, revisen la sección 3 (cambia dónde se ve 
 3. **`fecha_emision` va en hora de Lima**, sin zona horaria ni `Z` (`2026-10-15T10:30:00`). Se usa tal cual llega.
 4. **Solo IGV 18% gravado.** No hay soporte para exonerado, inafectado ni gratuito. Si no se mandan `gravadas` ni `igv`, se asume todo gravado al 18%.
 5. **El éxito se decide por el campo `estado`, no por el HTTP.** Un comprobante rechazado por SUNAT también responde `201`.
-6. **Para reintentar se reenvía el mismo número.** Nunca un número nuevo para reintentar un error, un `502` o un timeout: se salta un correlativo o se duplica.
+6. **Para reintentar se reenvía el mismo número.** Nunca un número nuevo para reintentar un error, un `503` o un timeout: se salta un correlativo o se duplica.
 7. **El `xml` y el `cdr` se guardan sin reformatear.** Si cambia un solo espacio, la firma deja de validar.
-8. **Plazo de envío de 3 días.** Un comprobante (de cualquier tipo) solo se envía hasta 3 días después de su emisión. Pasado ese plazo ya no se envía y se anula (sección 4). Emitir y reintentar dentro de plazo.
+8. **Plazo de envío: 3 días para facturas y notas, 7 para boletas.** Una factura o nota solo se envía hasta 3 días después de su emisión; una boleta entra al resumen diario hasta 7 días después. Pasado ese plazo ya no se envía y se anula (sección 4). Emitir y reintentar dentro de plazo.
 9. **No mandar notas de crédito ni de débito sobre una boleta hasta que el resumen de esa boleta esté `aceptado`.** SUNAT rechaza con `2119` ("el comprobante … no fue informado") la nota que llega antes, y ese número queda registrado como rechazado (sección 3).
 
 ## 1. Emitir: `POST /empresas/{ruc}/comprobantes`
@@ -108,25 +108,33 @@ POST /empresas/{ruc}/comprobantes?incluir=xml
 - `codigo` es `{tipo}-{numeracion}` y sirve para consultar después.
 - `hash` y `qr` son `null` hasta que el comprobante se firma. El `qr` (10 campos separados por `|`) se codifica tal cual como código QR en la representación impresa.
 - `codigo_error` y `descripcion_error` (código de SUNAT y su significado) solo vienen en estados `rechazado` o `error`.
+- Un `error` también puede traer uno de estos códigos propios. **El problema es de ese comprobante: seguir con los demás.** `reintentar_despues_seg` (si no es `null`) dice en cuántos segundos vale la pena repetir el mismo `POST`; antes se responde lo mismo.
+
+| `codigo_error` | Qué pasó | Qué hacer |
+|---|---|---|
+| `NO_VERIFICABLE` | Pudo haber llegado a SUNAT y la consulta no lo pudo confirmar; no se reenvía a ciegas | Repetir el mismo número pasado `reintentar_despues_seg` (15 min, 30 min, 1 h, 2 h) |
+| `SFS_DOCUMENTO` | El facturador funciona, pero no pudo procesar este comprobante | Igual. Si se corrigen fecha, total o receptor, se intenta de inmediato |
+| `EN_PROCESO` | Otro envío del mismo número está en curso | Repetir en un minuto |
+| `DECLARADA_SIN_XML` | Boleta ya declarada, pero el servidor no conserva su XML firmado | No reenviar ni reemplazar el `hash`, `qr` y `xml` guardados; consultar con `GET` |
 
 ### Estados
 
 | `estado` | Significado | Qué hacer |
 |---|---|---|
-| `aceptado` | SUNAT lo aceptó | Listo |
+| `aceptado` | SUNAT lo aceptó. Si `des_obse` dice "CDR pendiente de descarga", falta solo la constancia | Listo |
 | `aceptado_con_observaciones` | Aceptado con advertencias (ver `des_obse`) | Listo; revisar la observación |
 | `enviado` | SUNAT ya lo tiene, pero el CDR aún no se descargó (también cuando un reintento detecta que ya estaba) | Tratarlo como emitido y consultar con `GET` luego |
 | `generado` | Firmado y en espera. **Toda boleta queda así** hasta que su resumen la declara | Ver sección 3 |
 | `pendiente`, `validando` | En proceso | Consultar con `GET` más tarde |
 | `rechazado` | SUNAT lo rechazó (`codigo_error` explica) | Si es por contenido, corregir el dato y reenviar el mismo número. Si es una caída de SUNAT, la API lo reintenta sola (sección 4) |
 | `error` | SFS no pudo firmar o generar, o hubo un corte al enviar | Reintentar el mismo número, o esperar el reintento automático |
-| `anulado` | Anulado. También lo deja la API cuando venció el plazo de 3 días y SUNAT no lo recibió | Final. Si corresponde, emitir uno nuevo dentro de plazo |
+| `anulado` | Anulado. También lo deja la API cuando venció el plazo de envío y SUNAT no lo recibió | Final. Si corresponde, emitir uno nuevo dentro de plazo |
 
 ## 2. Consultar: `GET /empresas/{ruc}/comprobantes/{codigo}`
 
 El `codigo` es `{tipo}-{numeracion}`, ej. `01-F002-000010`.
 
-La respuesta trae `codigo`, `estado`, `des_obse`, `fec_gene`, `fec_envi`, `codigo_error`, `descripcion_error`, y siempre `xml` y `cdr` cuando ya existen.
+La respuesta trae `codigo`, `estado`, `des_obse`, `fec_gene`, `fec_envi`, `codigo_error`, `descripcion_error`, y siempre `hash`, `qr`, `xml` y `cdr` cuando ya existen. **Si alguno viene `null`, no reemplazar con él uno ya guardado.**
 
 - Da `404` si no existe y `400` si el formato es inválido.
 - El `cdr` está disponible solo **7 días** tras la aceptación. Después se archiva en el servidor, así que hay que descargarlo y guardarlo dentro de ese plazo.
@@ -142,7 +150,9 @@ La boleta **nunca se envía sola a SUNAT**: queda `generado` y se informa en un 
 - Todos los días a las **00:10 (hora de Lima)** arma y envía, por empresa, **un resumen por cada fecha pendiente** (un resumen declara una sola fecha; máximo 200 boletas). Incluye solo boletas de días anteriores; las de hoy esperan al día siguiente.
 - Resuelve el ticket de SUNAT solo, cada 2 minutos, y deja el CDR. No hay que consultar el resumen para cerrarlo.
 - Si SFS está caído, reintenta cada 10 minutos hasta 5 veces ese día; si no, lo deja para intervención manual (sección 5) y vuelve a intentarlo al día siguiente.
-- **Anula** las boletas pendientes que ya superaron el plazo de 3 días (si no, SUNAT rechazaría el resumen entero por la fecha vencida).
+- Si el resumen de una fecha queda en error, envía igual los de las demás fechas y reintenta solo ese.
+- Una boleta que ya va en un resumen aceptado o en proceso no se declara otra vez, aunque se repita su `POST`.
+- **Anula** las boletas pendientes que ya superaron el plazo de 7 días (si no, SUNAT rechazaría el resumen entero por la fecha vencida).
 
 ### Qué hace quien emite
 
@@ -156,7 +166,7 @@ La boleta **nunca se envía sola a SUNAT**: queda `generado` y se informa en un 
      | Situación de la boleta | Respuesta |
      |---|---|
      | Emitida, todavía sin declarar | `estado: "generado"` |
-     | Declarada en un resumen | `estado` = el del resumen (`enviado` mientras SUNAT procesa el ticket, luego `aceptado`, `rechazado`…); `des_obse: "Declarada en el resumen RC-20261019-001: ..."`; `cdr` = el del resumen |
+     | Declarada en un resumen | `estado` = el del resumen (`enviado` mientras SUNAT procesa el ticket, luego `aceptado`, `rechazado`…); `des_obse: "Declarada en el resumen RC-20261019-001: ..."`; `cdr` = el del resumen; `hash`, `qr` y `xml` = los de la boleta |
      | Anulada por plazo | `estado: "anulado"` y el motivo en `des_obse` |
      | Nunca la vio la API | `404` |
 
@@ -193,7 +203,7 @@ Si la nota se mandó antes de tiempo y quedó rechazada con `2119`, esperar a qu
 | `aceptado` | Marcar la boleta como declarada. Guardar el `cdr` si lo archivan |
 | `enviado` | Esperar: la API consulta el ticket sola. Volver a preguntar más tarde |
 | `rechazado` / `error` | **Intervención manual.** El resumen figura en `GET /empresas/{ruc}/reintentos?estado=manual` con las boletas que llevaba. Decidir si reencolar o anular |
-| `anulado` | Pasó el plazo de 3 días sin declararse. Tratarla como anulada y emitir una nueva si corresponde |
+| `anulado` | Pasó el plazo de 7 días sin declararse. Tratarla como anulada y emitir una nueva si corresponde |
 
 ## 4. Reintentos, plazo e idempotencia
 
@@ -205,8 +215,11 @@ El servicio decide según el estado que ya tiene:
 |---|---|
 | aceptado, enviado, anulado | No reenvía y devuelve el estado actual: repetirlo es seguro |
 | rechazado por contenido | Limpia y reenvía con el dato corregido |
-| rechazado o error por una caída de SUNAT, factura o nota | **Consulta antes a SUNAT.** Si ya lo tiene responde `enviado`; si no, lo reenvía; si no puede confirmar, `502` |
-| error (boleta) | La vuelve a generar |
+| rechazado o error por una caída de SUNAT, factura o nota | **Consulta antes a SUNAT.** Si ya lo tiene responde `aceptado` (o `enviado` si falta el XML firmado o está de baja); si no, lo reenvía; si no puede confirmar, `error` con `NO_VERIFICABLE` |
+| generado a medio enviar, factura o nota | Igual que el anterior, si un envío previo quedó sin respuesta |
+| cualquiera sin aceptar, con el plazo vencido | Consulta a SUNAT (facturas y notas) y, si no lo tiene, responde `anulado`; no lo envía |
+| boleta que ya va en un resumen | No la firma de nuevo: responde el estado del resumen |
+| error (boleta) | La vuelve a generar, respetando la espera de `reintentar_despues_seg` |
 
 No se reintenta un `rechazado` por contenido sin cambiar nada: se rechaza igual. Se corrige según `codigo_error` y `descripcion_error`.
 
@@ -223,9 +236,9 @@ Cada minuto la API revisa los comprobantes en `error` o `rechazado` y los clasif
 - Necesita los archivos del comprobante guardados en la API; si faltan, pasa a `manual` y hay que reenviarlo desde el sistema de origen.
 - Un `manual` que se corrige y se reenvía bien (con el `POST`) pasa solo a `resuelto`.
 
-### Plazo de 3 días
+### Plazo de envío
 
-Si pasaron más de 3 días desde la emisión y el comprobante sigue sin llegar a SUNAT, **la API lo anula** (`estado: "anulado"`, con el motivo en `des_obse`) y deja de reenviarlo. Antes de anular consulta a SUNAT: si SUNAT ya lo tiene, queda `resuelto`; si no pudo confirmar, no anula nada.
+Si pasaron más de 3 días desde la emisión de una factura o nota, o más de 7 desde la de una boleta, y el comprobante sigue sin llegar a SUNAT, **la API lo anula** (`estado: "anulado"`, con el motivo en `des_obse`) y deja de reenviarlo. Antes de anular consulta a SUNAT: si SUNAT ya lo tiene, queda `resuelto`; si no pudo confirmar, no anula nada.
 
 La anulación es **solo interna**: no se comunica nada a SUNAT, que nunca recibió el comprobante. Quien lo emitió debe reemplazarlo por uno nuevo dentro de plazo. Lo mismo rige para boletas pendientes (sección 3).
 
@@ -248,24 +261,26 @@ La anulación es **solo interna**: no se comunica nada a SUNAT, que nunca recibi
 | `200` | Los `GET` y `POST /resumenes-diarios` | — |
 | `400` | `incluir` o `estado` inválido, o `codigo` mal formado | Corregir la llamada |
 | `404` | RUC no dado de alta, o comprobante inexistente | Verificar |
-| `409` | No se pudo armar el resumen a mano (`detail`) | Leer el detalle |
+| `409` | No se pudo armar el resumen a mano, o no se puede anular la boleta todavía (`detail`) | Leer el detalle |
 | `422` | Dato inválido: campo faltante, factura sin RUC, boleta mayor a S/ 700 sin DNI/CE, nota sin `referencia` | Corregir y **no reintentar igual** |
-| `502` | SFS caído, o no se pudo verificar en SUNAT | Reintentar luego con el **mismo número** (o esperar el reintento automático) |
+| `503` | El facturador de la empresa no está disponible: **ningún** comprobante puede salir ahora. Trae `Retry-After` (segundos) y `"codigo": "SERVICIO_NO_DISPONIBLE"` | Detener los envíos y reintentar luego con el **mismo número** |
+| `502` | El servicio mismo no responde (lo contesta el proxy), o SUNAT no responde a una guía | Tratarlo como `503` |
 
-El formato de error es `{"detail": "texto"}`. En un `422` de campos, `detail` es una lista de `{loc, msg, type}`.
+El formato de error es `{"detail": "texto"}`. Un problema de un solo comprobante no usa el código HTTP: es un `201` con `estado: "error"` (sección 1). En un `422` de campos, `detail` es una lista de `{loc, msg, type}`.
 
-**Timeouts:** el `POST` es síncrono (firma + envío a SUNAT) y puede tardar de 1 a 10 segundos o más. Conviene un timeout de cliente de al menos 60 s. Si se agota, **no asumir que falló**: hacer `GET` del `codigo`. Si da `404`, no llegó y se reenvía el mismo `POST`; si existe, se usa su estado.
+**Timeouts:** el `POST` es síncrono (firma + envío a SUNAT) y puede tardar de 1 a 10 segundos o más. El servidor nunca tarda más de 100 s: conviene un timeout de cliente de 120 s. Si se agota, **no asumir que falló**: hacer `GET` del `codigo`. Si da `404`, no llegó y se reenvía el mismo `POST`; si existe, se usa su estado.
 
 ## 7. Flujo recomendado
 
 1. Armar el payload y calcular `valor`, `valor_venta`, `igv_venta`, `precio`, `gravadas`, `igv` y `total` de forma consistente.
-2. Hacer `POST` con `?incluir=xml` y timeout de 60 s o más.
+2. Hacer `POST` con `?incluir=xml` y timeout de 120 s.
 3. Decidir por `estado`:
    - **Éxito** (`aceptado`, `aceptado_con_observaciones`, `enviado`): guardar `xml`, `hash` y `qr`.
    - **Boleta `generado`**: guardar `xml`, `hash` y `qr`; **no hace falta hacer nada más**, la API la declara a las 00:10.
    - **`pendiente` o `validando`**: consultar con `GET` más tarde.
    - **`rechazado` por contenido**: mostrar `descripcion_error` y corregir el dato.
-   - **`error`, `502` o timeout**: reintentar con el mismo número, o esperar el reintento automático.
+   - **`error`**: seguir con los demás y repetir este más tarde, según `reintentar_despues_seg`.
+   - **`503`, `502` o timeout**: reintentar con el mismo número, o esperar el reintento automático.
 4. Para facturas y notas: consultar con `GET` hasta tener el `cdr` y guardarlo dentro de los 7 días.
 5. Para boletas: conciliar una vez al día con `GET /resumenes` o con el `GET` de cada boleta.
 6. Revisar a diario `GET /reintentos?estado=manual`.
@@ -284,7 +299,8 @@ El formato de error es `{"detail": "texto"}`. En un `422` de campos, `detail` es
 - [ ] **Conciliar boletas** con `GET /resumenes` o con el `GET` de cada boleta; dejar de tratar `404` como "ya declarada".
 - [ ] **No mandar notas sobre boletas hasta que la boleta figure `aceptado`** (consultar `GET /comprobantes/03-{numeración}`).
 - [ ] Reintentar siempre con el mismo número.
-- [ ] Emitir y reenviar dentro del plazo de 3 días.
+- [ ] Emitir y reenviar dentro del plazo (3 días facturas y notas, 7 boletas).
+- [ ] Ante un `201` con `estado: "error"`, seguir con los demás comprobantes; detenerse solo con `502` o `503`.
 - [ ] Revisar a diario `GET /reintentos?estado=manual`.
 
 ## 9. Guías de remisión (GRE)

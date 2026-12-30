@@ -9,11 +9,12 @@ llama de más, solo responde que no hay nada que resumir (un candado por empresa
 se crucen).
 
 Qué hace cada corrida de una empresa:
-  1. Boletas pendientes cuyo plazo de envío venció (PLAZO_ENVIO_DIAS, 3) se anulan: un RC
+  1. Boletas pendientes cuyo plazo de envío venció (PLAZO_BOLETA_DIAS, 7) se anulan: un RC
      declara una sola fecha de referencia, y SUNAT rechaza el resumen entero si esa fecha
      está fuera de plazo; una boleta vencida no se puede salvar, así que no arrastra a las
      demás. Quedan anuladas en SFS y en /reintentos (estado anulado).
-  2. Se arma y envía un resumen por cada fecha pendiente, hasta que no queden. Las boletas
+  2. Se arma y envía un resumen por cada fecha pendiente, hasta que no queden. Si el de una
+     fecha queda en error, se sigue con las demás y solo esa se reintenta. Las boletas
      ya declaradas cuya anulación se pidió (app/anulaciones.py) entran acá con estado 3.
   3. Un resumen que SFS deja en error o rechazado queda en /reintentos como 'manual', con
      las boletas que declaraba. El ticket de los enviados lo resuelve app/reintentos.py.
@@ -52,6 +53,7 @@ def _hora() -> hora_del_dia:
 def _anular_vencidas(empresa, hoy: date) -> list[str]:
     """Anula las boletas pendientes que ya no se pueden declarar. Devuelve sus números."""
     ruc = empresa.ruc
+    resumenes.descartar_declaradas(empresa, ruc)
     anuladas = []
     for numero in consultas.boletas_pendientes_resumen(empresa.bd_path, ruc):
         cab = archivos.leer_cabecera_boleta(empresa.data_dir, ruc, numero)
@@ -62,9 +64,9 @@ def _anular_vencidas(empresa, hoy: date) -> list[str]:
         except ValueError:
             continue
         dias = (hoy - emision).days
-        if dias <= reintentos.PLAZO_ENVIO_DIAS:
+        if dias <= reintentos.PLAZO_BOLETA_DIAS:
             continue
-        motivo = (f"Anulada: venció el plazo de {reintentos.PLAZO_ENVIO_DIAS} días para declararla a SUNAT "
+        motivo = (f"Anulada: venció el plazo de {reintentos.PLAZO_BOLETA_DIAS} días para declararla a SUNAT "
                   f"(emitida el {emision:%d/%m/%Y}, {dias} días) y no entró en ningún resumen")
         if consultas.anular_documento(empresa.bd_path, ruc, "03", numero, motivo, estados=("02",)):
             reintentos.registrar_anulado(ruc, "03", numero, motivo)
@@ -77,12 +79,16 @@ def _correr(empresa, hoy: date) -> tuple[list[dict], list[str], str | None]:
     """(resúmenes enviados, boletas anuladas, motivo de fallo o None)."""
     ruc = empresa.ruc
     anuladas = _anular_vencidas(empresa, hoy)
-    enviados = []
+    enviados, fallos, con_error = [], [], set()
     for _ in range(MAX_RESUMENES_POR_CORRIDA):
         try:
-            resultado = resumenes.armar_y_enviar_resumen(empresa, ruc)
+            resultado = resumenes.armar_y_enviar_resumen(empresa, ruc, omitir_fechas=con_error)
         except resumenes.SinPendientes:
             break
+        except sfs_cliente.SfsDocumento as e:
+            con_error.add(e.fecha_referencia)
+            fallos.append(f"el resumen de las boletas del {e.fecha_referencia:%d/%m/%Y} no se pudo procesar: {e}")
+            continue
         enviados.append(resultado)
         if resultado["estado"] in rechazos.ESTADOS_RECHAZO:
             rechazos.registrar(ruc, resultado["numeracion_rc"], resultado["estado"], resultado["des_obse"],
@@ -94,9 +100,11 @@ def _correr(empresa, hoy: date) -> tuple[list[dict], list[str], str | None]:
                 + (f"; anuladas: {', '.join(resultado['anuladas'])}" if resultado["anuladas"] else ""),
                 resultado["des_obse"])
             if resultado["estado"] == "error":
-                # SFS no lo envió y las boletas siguen pendientes: se vuelve a intentar.
-                return enviados, anuladas, f"el resumen {resultado['numeracion_rc']} quedó en error: {resultado['des_obse']}"
-    return enviados, anuladas, None
+                # SFS no lo envió y sus boletas siguen pendientes: esa fecha se vuelve a
+                # intentar en la próxima corrida; las demás no la esperan.
+                con_error.add(date.fromisoformat(resultado["fecha_referencia"]))
+                fallos.append(f"el resumen {resultado['numeracion_rc']} quedó en error: {resultado['des_obse']}")
+    return enviados, anuladas, "; ".join(fallos) or None
 
 
 def ciclo_empresa(empresa) -> None:

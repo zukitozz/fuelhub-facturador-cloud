@@ -21,14 +21,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import configuracion
+from . import alertas, configuracion, tiempo
 
 logger = logging.getLogger(__name__)
 
 _URL_TOKEN = "https://api-seguridad.sunat.gob.pe/v1/clientesextranet/{client_id}/oauth2/token/"
 _URL_VALIDAR = "https://api.sunat.gob.pe/v1/contribuyente/contribuyentes/{ruc}/validarcomprobante"
 _SCOPE = "https://api.sunat.gob.pe/v1/contribuyente/contribuyentes"
-_TIMEOUT_SEG = 30
+_TIMEOUT_SEG = 10
 _MARGEN_TOKEN_SEG = 60
 
 # estadoCp de la respuesta de SUNAT.
@@ -44,7 +44,7 @@ _tokens: dict[str, tuple[str, float]] = {}  # client_id -> (access_token, vence_
 
 def _post(url: str, data: bytes, headers: dict) -> dict:
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=_TIMEOUT_SEG) as r:
+    with urllib.request.urlopen(req, timeout=tiempo.acotar(_TIMEOUT_SEG)) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -89,13 +89,23 @@ def consultar_comprobante(empresa, ruc: str, tipo: str, serie: str, numero: str,
         "monto": f"{monto:.2f}",
     }
     resultado = (DESCONOCIDO, "sin respuesta")
+    rechazada = False
     for i, cred in enumerate(candidatas):
         resultado, reintentar = _consultar_con(cred, cuerpo, serie, numero)
+        if es_rechazo(resultado[1]) and not rechazada:
+            rechazada = True
+            alertas.emitir(alertas.CREDENCIAL_RECHAZADA, ruc,
+                           f"SUNAT rechazó la credencial de consulta del RUC {cred.ruc} ({resultado[1]})")
         if not reintentar or i == len(candidatas) - 1:
             return resultado
         logger.warning("Consulta integrada de %s-%s: la credencial de %s falló (%s); se prueba con la siguiente.",
                        serie, numero, cred.ruc, resultado[1])
     return resultado
+
+
+def es_rechazo(detalle: str) -> bool:
+    """¿El DESCONOCIDO se debe a la credencial, y no a que SUNAT no responda?"""
+    return detalle in ("HTTP 400", "HTTP 401", "HTTP 403") or detalle.startswith("faltan credenciales")
 
 
 def _consultar_con(cred, cuerpo: dict, serie: str, numero: str) -> tuple[tuple[str, str], bool]:

@@ -16,12 +16,18 @@ import os
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
-from . import anulaciones, archivos, ciclo, configuracion, consulta_integrada, consultas, estados, guias, qr, seguridad, rechazos, registro_resumenes, reenvio, reintentos, resumenes, sfs_cliente, simulado, ticket_resumen
+from . import alertas, anulaciones, archivos, ciclo, configuracion, consultas, estados, guias, qr, seguridad, rechazos, registro_resumenes, reenvio, reintentos, resumenes, sfs_cliente, simulado, ticket_resumen, tiempo, verificaciones
 from .esquemas import ComprobanteAceptado, ComprobanteEntrada, EstadoComprobante, GuiaEntrada
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+# Un POST no espera más que esto a que termine otro envío del mismo comprobante.
+_ESPERA_BLOQUEO_SEG = 10
+_ESPERA_BLOQUEO_REINTENTO_SEG = 60
+_RETRY_AFTER_SEG = 300
 
 @asynccontextmanager
 async def _ciclo_de_vida(app: FastAPI):
@@ -130,10 +136,35 @@ def crear_comprobante(
     empresa = _empresa_o_404(ruc)
     # Un solo envío a la vez por comprobante: el reintento automático no debe cruzarse
     # con este POST (ver app/reintentos.py).
-    with reintentos.bloqueo(ruc, codigo):
+    with tiempo.con_limite(), reintentos.bloqueo(ruc, codigo, maximo_seg=_ESPERA_BLOQUEO_SEG) as libre:
+        if not libre:
+            mensaje = "Otro envío de este mismo comprobante está en curso; reintentar en un momento."
+            if comprobante.anulada:
+                raise HTTPException(status_code=409, detail=mensaje)
+            return _en_error(codigo, "EN_PROCESO", mensaje, _ESPERA_BLOQUEO_REINTENTO_SEG)
         if comprobante.anulada:
             return _anular_boleta(empresa, ruc, comprobante, codigo)
         return _procesar_comprobante(empresa, ruc, comprobante, pedido)
+
+
+def _en_error(codigo: str, codigo_error: str, detalle: str, segundos: int | None = None) -> ComprobanteAceptado:
+    """El problema es de este comprobante: 201 con estado error, para que quien envía siga con
+    los demás. (Un 503, en cambio, dice que ninguno puede salir ahora.)"""
+    return ComprobanteAceptado(codigo=codigo, estado="error", des_obse=detalle, codigo_error=codigo_error,
+                               descripcion_error=verificaciones.DESCRIPCIONES.get(codigo_error),
+                               reintentar_despues_seg=segundos)
+
+
+def _en_espera(codigo: str, espera: dict | None) -> ComprobanteAceptado:
+    if espera is None:   # venció entre que se anotó y se leyó: le quedaba un segundo
+        espera = {"motivo": verificaciones.NO_VERIFICABLE, "segundos": 1,
+                  "detalle": verificaciones.DESCRIPCIONES[verificaciones.NO_VERIFICABLE]}
+    return _en_error(codigo, espera["motivo"], espera["detalle"], espera["segundos"])
+
+
+def _no_disponible(detalle: str) -> JSONResponse:
+    return JSONResponse(status_code=503, headers={"Retry-After": str(_RETRY_AFTER_SEG)},
+                        content={"detail": f"SFS no disponible: {detalle}", "codigo": alertas.SERVICIO_NO_DISPONIBLE})
 
 
 def _anular_boleta(empresa, ruc: str, comprobante: ComprobanteEntrada, codigo: str) -> ComprobanteAceptado:
@@ -195,74 +226,115 @@ def crear_guia(
     return guias.a_aceptado(fila, pedido)
 
 
-def _procesar_comprobante(empresa, ruc: str, comprobante: ComprobanteEntrada, pedido: set) -> ComprobanteAceptado:
-    try:
-        escrito = archivos.escribir_comprobante(comprobante, ruc, empresa.data_dir)
-    except ValueError as e:
-        # Dato de entrada incompleto (p.ej. nota sin 'referencia') — responsabilidad
-        # de quien llama, no un fallo del servicio.
-        rechazos.registrar(
-            ruc, f"{comprobante.tipo_comprobante}-{comprobante.numeracion_comprobante}",
-            "invalido", str(e), "validacion",
-        )
-        raise HTTPException(status_code=422, detail=str(e)) from e
+def _ya_en_sunat(empresa, tipo: str, numero: str, detalle: str, pedido: set) -> dict:
+    """
+    Campos de la respuesta para una factura o nota que SUNAT ya tiene, aunque SFS diga otra
+    cosa. "aceptado" solo si está el XML firmado: quien recibe un aceptado guarda el hash, el
+    QR y el XML de la respuesta, y vacíos borrarían los suyos.
+    """
+    datos = qr.leer_xml(empresa.firma_dir, empresa.ruc, tipo, numero)
+    campos = {"codigo": f"{tipo}-{numero}", "estado": "aceptado" if datos else "enviado",
+              "des_obse": f"SUNAT ya registró este comprobante ({detalle}); CDR pendiente de descarga, no reenviar."}
+    if datos:
+        xml, _ = _adjuntos(empresa, empresa.ruc, tipo, numero, "02", pedido & {"xml"})
+        campos.update(hash=datos["hash"], qr=datos["qr"], xml=xml)
+    return campos
 
+
+def _baja_en_sunat(codigo: str, detalle: str) -> dict:
+    return {"codigo": codigo, "estado": "enviado",
+            "des_obse": f"SUNAT ya registró este comprobante y lo tiene de baja ({detalle}); no reenviar."}
+
+
+def _post_de_boleta_declarada(empresa, numero: str, codigo: str, pedido: set) -> ComprobanteAceptado | None:
+    """Repetir el POST de una boleta que ya va en un resumen no la firma ni la declara de nuevo."""
+    declarada = _boleta_en_resumen(empresa, numero, codigo)
+    if declarada is None or declarada.estado not in ("aceptado", "aceptado_con_observaciones", "enviado"):
+        return None
+    if not declarada.hash:
+        return _en_error(codigo, "DECLARADA_SIN_XML",
+                         f"{declarada.des_obse}. El servidor ya no tiene su XML firmado; no reenviar.")
+    return ComprobanteAceptado(codigo=codigo, estado=declarada.estado, des_obse=declarada.des_obse,
+                               hash=declarada.hash, qr=declarada.qr,
+                               xml=declarada.xml if "xml" in pedido else None,
+                               cdr=declarada.cdr if "cdr" in pedido else None)
+
+
+def _fallo_sfs(empresa, tipo: str, numero: str, huella: str, comprobante: ComprobanteEntrada,
+               total: float, pedido: set, e: sfs_cliente.SfsError):
+    """La respuesta cuando SFS falló a mitad de un POST."""
+    ruc, codigo = empresa.ruc, f"{tipo}-{numero}"
+    logger.error("SFS falló con %s %s: %s", ruc, codigo, e)
+    rechazos.registrar(ruc, codigo, "no_disponible", str(e), "red")
+    # El corte pudo ocurrir después de que SUNAT recibió el comprobante: se le pregunta antes
+    # de que el caller reintente y duplique.
+    if e.envio_intentado and tipo not in sfs_cliente.TIPOS_SIN_ENVIO_INDIVIDUAL:
+        accion, detalle = reenvio.resultado_de_sunat(*verificaciones.consultar(
+            empresa, tipo, numero, comprobante.fecha_emision, total, huella)) or (None, "")
+        if accion == reenvio.YA_EN_SUNAT:
+            return ComprobanteAceptado(**_ya_en_sunat(empresa, tipo, numero, detalle, pedido))
+        if accion == reenvio.BAJA_EN_SUNAT:
+            return ComprobanteAceptado(**_baja_en_sunat(codigo, detalle))
+    if e.documento_dudoso:
+        espera = verificaciones.en_espera(empresa, tipo, numero, huella)
+        if not espera or espera["segundos"] <= verificaciones.ENVIO_RECIENTE_SEG:
+            verificaciones.fallo(empresa, tipo, numero, verificaciones.SFS_DOCUMENTO, str(e), huella)
+    if isinstance(e, sfs_cliente.SfsDocumento):
+        return _en_espera(codigo, verificaciones.en_espera(empresa, tipo, numero, huella))
+    alertas.emitir(alertas.SERVICIO_NO_DISPONIBLE, ruc, str(e))
+    return _no_disponible(str(e))
+
+
+def _procesar_comprobante(empresa, ruc: str, comprobante: ComprobanteEntrada, pedido: set):
     tipo = comprobante.tipo_comprobante
     numero = comprobante.numeracion_comprobante
     codigo = f"{tipo}-{numero}"
+    try:
+        archivos.validar(comprobante)
+    except ValueError as e:
+        # Dato de entrada incompleto (p.ej. nota sin 'referencia') — responsabilidad
+        # de quien llama, no un fallo del servicio.
+        rechazos.registrar(ruc, codigo, "invalido", str(e), "validacion")
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    total = float(archivos.totales(comprobante)[2])
+    huella = verificaciones.huella(comprobante.fecha_emision, total, comprobante.receptor.numero_documento)
+
+    # Mientras siga abierto en SFS (o no esté), lo que ya se sabe de él decide sin tocar nada.
+    previo = consultas.consultar_estado(empresa.bd_path, ruc, tipo, numero)
+    if previo is None or previo["ind_situ"] in reenvio.ESTADOS_ABIERTOS:
+        if tipo == "03":
+            declarada = _post_de_boleta_declarada(empresa, numero, codigo, pedido)
+            if declarada:
+                return declarada
+        espera = verificaciones.en_espera(empresa, tipo, numero, huella)
+        if espera:
+            return _en_espera(codigo, espera)
+
+    escrito = {}
+    def escribir():
+        escrito.update(archivos.escribir_comprobante(comprobante, ruc, empresa.data_dir))
 
     # Un reintento de algo que quedó en error o rechazado: se limpia en SFS para que el
-    # reenvío sea real (si no, SFS devuelve el mismo estado viejo sin enviar nada), y un
-    # error con riesgo de duplicado se verifica antes con SUNAT. Ver app/reenvio.py.
-    accion, detalle_previo = reenvio.preparar(
-        empresa, ruc, tipo, numero, comprobante.fecha_emision, escrito["total"])
+    # reenvío sea real (si no, SFS devuelve el mismo estado viejo sin enviar nada), y si pudo
+    # haber llegado a SUNAT, o venció su plazo, se verifica antes. Ver app/reenvio.py.
+    accion, detalle_previo = reenvio.preparar(empresa, ruc, tipo, numero, comprobante.fecha_emision,
+                                              total, huella=huella, antes_de_limpiar=escribir)
     if accion == reenvio.YA_EN_SUNAT:
-        return ComprobanteAceptado(
-            codigo=codigo, estado="enviado",
-            des_obse=f"SUNAT ya registró este comprobante ({detalle_previo}); no reenviar.",
-        )
+        return ComprobanteAceptado(**_ya_en_sunat(empresa, tipo, numero, detalle_previo, pedido))
+    if accion == reenvio.BAJA_EN_SUNAT:
+        return ComprobanteAceptado(**_baja_en_sunat(codigo, detalle_previo))
     if accion == reenvio.ANULADO_POR_PLAZO:
         return ComprobanteAceptado(codigo=codigo, estado="anulado", des_obse=detalle_previo)
     if accion == reenvio.INDETERMINADO:
         rechazos.registrar(ruc, codigo, "no_verificable", detalle_previo, "red")
-        raise HTTPException(
-            status_code=502,
-            detail=f"El comprobante está en error y no se pudo verificar en SUNAT si ya lo tiene "
-                   f"({detalle_previo}); no se reenvía a ciegas. Reintentar más tarde.",
-        )
+        return _en_espera(codigo, verificaciones.en_espera(empresa, tipo, numero, huella))
 
+    if not escrito:
+        escribir()
     try:
-        if tipo in sfs_cliente.TIPOS_SIN_ENVIO_INDIVIDUAL:
-            # Boleta: se genera/firma y se deja en la bandeja de SFS, pero NO se
-            # envía sola — ver sfs_cliente.generar_y_enviar para el porqué. El
-            # resumen diario (POST /empresas/{ruc}/resumenes-diarios) es quien de
-            # verdad la envía, agrupada con las demás boletas pendientes.
-            fila = sfs_cliente.generar(empresa.sfs_base_url, ruc, tipo, numero, bd_path=empresa.bd_path)
-        else:
-            fila = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, tipo, numero, bd_path=empresa.bd_path)
+        fila = reenvio.enviar(empresa, tipo, numero)
     except sfs_cliente.SfsError as e:
-        logger.error("SFS no disponible para %s (%s): %s", ruc, escrito["base"], e)
-        rechazos.registrar(ruc, codigo, "no_disponible", str(e), "red")
-        # El corte pudo ocurrir después de que SUNAT recibió el comprobante: antes de
-        # que el caller reintente (y duplique), se le pregunta a SUNAT.
-        if tipo not in sfs_cliente.TIPOS_SIN_ENVIO_INDIVIDUAL:
-            serie, corr = numero.split("-", 1) if "-" in numero else ("0000", numero)
-            estado_sunat, detalle = consulta_integrada.consultar_comprobante(
-                empresa, ruc, tipo, serie, corr, comprobante.fecha_emision, escrito["total"])
-            if estado_sunat == consulta_integrada.ACEPTADO:
-                logger.warning("%s-%s: SFS falló pero SUNAT ya lo tiene; no se reenvía.", ruc, codigo)
-                return ComprobanteAceptado(
-                    codigo=codigo, estado="enviado",
-                    des_obse="SUNAT ya registró este comprobante (CDR pendiente de descarga); no reenviar.",
-                )
-            raise HTTPException(
-                status_code=502,
-                detail=f"SFS no disponible: {e} (consulta a SUNAT: {estado_sunat}, {detalle})",
-            ) from e
-        # 502: el comprobante YA quedó escrito en DATA (ver 'escrito' arriba) — un
-        # reintento posterior de GET/alguna operación de soporte puede recuperarlo
-        # sin que el caller tenga que volver a mandar el payload.
-        raise HTTPException(status_code=502, detail=f"SFS no disponible: {e}") from e
+        return _fallo_sfs(empresa, tipo, numero, huella, comprobante, total, pedido, e)
 
     ind_situ = fila.get("ind_situ", "")
     estado = estados.legible(ind_situ)
@@ -288,6 +360,13 @@ def _procesar_comprobante(empresa, ruc: str, comprobante: ComprobanteEntrada, pe
                 hash_=hash_,
             )
 
+    # Una boleta en error nunca salió, así que nada impide volver a firmarla en cada POST, y
+    # con los mismos datos da el mismo error: se espacia. (Una factura la sigue reintentos.py.)
+    reintentar = None
+    if tipo == "03" and ind_situ == "06":
+        reintentar = verificaciones.fallo(empresa, tipo, numero, verificaciones.SFS_DOCUMENTO,
+                                          fila.get("des_obse", ""), huella)
+
     # Se piden en este mismo POST porque en una BOLETA no hay otra oportunidad: una vez
     # que el resumen la consume, su fila sale de la bandeja de SFS y el GET da 404.
     xml, cdr = _adjuntos(empresa, ruc, tipo, numero, ind_situ, pedido)
@@ -302,27 +381,39 @@ def _procesar_comprobante(empresa, ruc: str, comprobante: ComprobanteEntrada, pe
         descripcion_error=descripcion_error,
         xml=xml,
         cdr=cdr,
+        reintentar_despues_seg=reintentar,
     )
 
 
-def _boleta_en_resumen(empresa, ruc: str, tipo: str, numero: str, codigo: str) -> EstadoComprobante | None:
+def _boleta_en_resumen(empresa, numero: str, codigo: str) -> EstadoComprobante | None:
     """Una boleta ya declarada sale de la bandeja de SFS (queda dentro de su resumen): su
     estado es el del resumen que la llevó. None si no consta en ningún resumen."""
-    if tipo != "03":
+    ruc = empresa.ruc
+    declaracion = registro_resumenes.declaracion(empresa, numero)
+    if declaracion is None:
         return None
-    rc = registro_resumenes.rc_de_boleta(ruc, numero)
-    if rc is None:
-        return None
+    situacion, rc = declaracion
     estado_rc = consultas.consultar_estado(empresa.bd_path, ruc, "RC", rc)
     ind_situ = estado_rc["ind_situ"] if estado_rc else ""
     cdr = (consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, "RC", rc)
            if ind_situ in consultas._ESTADOS_CON_CDR else None)
+    # El resumen puede seguir en error en SFS con el ticket por resolver, o cerrado como
+    # aceptado con un CDR que lo rechaza: manda la situación, no la fila.
+    estado = {
+        registro_resumenes.ACEPTADA: estados.legible(ind_situ) if ind_situ in consultas._ESTADOS_CON_CDR else "aceptado",
+        registro_resumenes.EN_PROCESO: "enviado",
+        registro_resumenes.RECHAZADA: estados.legible(ind_situ) if ind_situ in ("05", "06", "10") else "rechazado",
+    }[situacion]
+    datos = qr.leer_xml(empresa.firma_dir, ruc, "03", numero)
     return EstadoComprobante(
         codigo=codigo,
-        estado=estados.legible(ind_situ) if estado_rc else "enviado",
+        estado=estado,
         des_obse=f"Declarada en el resumen {rc}" + (f": {estado_rc['des_obse']}" if estado_rc else ""),
         fec_gene=estado_rc["fec_gene"] if estado_rc else None,
         fec_envi=estado_rc["fec_envi"] if estado_rc else None,
+        hash=datos["hash"] if datos else None,
+        qr=datos["qr"] if datos else None,
+        xml=consultas.obtener_xml_firmado(empresa.firma_dir, ruc, "03", numero) if datos else None,
         cdr=cdr,
     )
 
@@ -347,13 +438,21 @@ def consultar_comprobante(ruc: str, codigo: str):
         return guias.a_estado(fila)
 
     estado_sfs = consultas.consultar_estado(empresa.bd_path, ruc, tipo, numero)
+    if tipo == "03" and (estado_sfs is None or estado_sfs["ind_situ"] in reenvio.ESTADOS_ABIERTOS):
+        # Lo que conste en un resumen vale más que una fila que haya quedado abierta en SFS
+        # por repetir el POST de una boleta ya declarada.
+        encontrada = (_boleta_anulada(empresa, ruc, tipo, numero, codigo)
+                      or _boleta_en_resumen(empresa, numero, codigo))
+        if encontrada and (estado_sfs is None or encontrada.estado not in rechazos.ESTADOS_RECHAZO | {"anulado"}):
+            return encontrada
+    if tipo in ("01", "07", "08") and (estado_sfs is None or estado_sfs["ind_situ"] in reenvio.ESTADOS_ABIERTOS):
+        confirmado = verificaciones.confirmado(ruc, tipo, numero)
+        accion, detalle = reenvio.resultado_de_sunat(*confirmado) if confirmado else (None, "")
+        if accion == reenvio.YA_EN_SUNAT:
+            return EstadoComprobante(**_ya_en_sunat(empresa, tipo, numero, detalle, _INCLUIR_VALIDOS))
+        if accion == reenvio.BAJA_EN_SUNAT:
+            return EstadoComprobante(**_baja_en_sunat(codigo, detalle))
     if estado_sfs is None:
-        anulada = _boleta_anulada(empresa, ruc, tipo, numero, codigo)
-        if anulada:
-            return anulada
-        declarada = _boleta_en_resumen(empresa, ruc, tipo, numero, codigo)
-        if declarada:
-            return declarada
         raise HTTPException(status_code=404, detail=f"No existe el comprobante {codigo} para el RUC {ruc}.")
 
     if tipo == "RC" and estado_sfs["ind_situ"] not in consultas._ESTADOS_CON_CDR:
@@ -379,12 +478,15 @@ def consultar_comprobante(ruc: str, codigo: str):
         rechazos.registrar(ruc, codigo, estado, estado_sfs["des_obse"], "consulta",
                            descripcion_error=descripcion_error)
 
+    datos = qr.leer_xml(empresa.firma_dir, ruc, tipo, numero) if estados.firmado(estado_sfs["ind_situ"]) else None
     return EstadoComprobante(
         codigo=codigo,
         estado=estado,
         des_obse=estado_sfs["des_obse"],
         fec_gene=estado_sfs["fec_gene"],
         fec_envi=estado_sfs["fec_envi"],
+        hash=datos["hash"] if datos else None,
+        qr=datos["qr"] if datos else None,
         codigo_error=codigo_error,
         descripcion_error=descripcion_error,
         xml=xml,
@@ -396,7 +498,7 @@ def consultar_comprobante(ruc: str, codigo: str):
 def listar_rechazos(
     ruc: str,
     desde: Optional[date] = Query(None, description="Solo desde este día (hora de Lima), AAAA-MM-DD"),
-    origen: Optional[str] = Query(None, description="sunat | sfs | validacion | red | resumen | consulta"),
+    origen: Optional[str] = Query(None, description="sunat | sfs | validacion | red | resumen | consulta | reintento | alerta"),
     limite: int = Query(100, ge=1, le=1000),
 ):
     """
@@ -488,6 +590,10 @@ def crear_resumen_diario(ruc: str):
         return {"mensaje": "No hay boletas de días anteriores pendientes de resumir."}
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
+    except sfs_cliente.SfsDocumento as e:
+        logger.error("SFS no pudo con el resumen de %s: %s", ruc, e)
+        raise HTTPException(status_code=409, detail=f"SFS no pudo procesar el resumen: {e}") from e
     except sfs_cliente.SfsError as e:
         logger.error("SFS no disponible armando resumen para %s: %s", ruc, e)
-        raise HTTPException(status_code=502, detail=f"SFS no disponible: {e}") from e
+        alertas.emitir(alertas.SERVICIO_NO_DISPONIBLE, ruc, str(e))
+        return _no_disponible(str(e))

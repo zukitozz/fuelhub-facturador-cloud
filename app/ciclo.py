@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 
-from . import configuracion, reintentos, resumen_automatico
+from . import configuracion, reintentos, resumen_automatico, verificaciones
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,7 @@ INTERVALO_CICLO_SEG = reintentos._entero_de_entorno("FACTURADOR_API_REINTENTOS_C
 
 
 def ciclo() -> None:
+    verificaciones.nuevo_ciclo()
     for empresa in configuracion.listar_empresas():
         for tarea in (reintentos.ciclo_empresa, resumen_automatico.ciclo_empresa):
             try:

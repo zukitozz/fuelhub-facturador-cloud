@@ -32,7 +32,7 @@ lista_truncada = {"validacion": "EXITO", "listaBandejaFacturador": [
 al_enviar = None  # efecto en la SQLite al llamar enviarXML
 
 
-def _post(base_url, path, payload):
+def _post(base_url, path, payload, *_):
     llamadas.append(path)
     if path.endswith("enviarXML.htm") and al_enviar:
         al_enviar()
@@ -66,7 +66,7 @@ except sfs.SfsError as e:
 _set("03", "B003-248734", "01")
 n = len(llamadas)
 orig = sfs._post
-def _post_segunda(base_url, path, payload):
+def _post_segunda(base_url, path, payload, *_):
     if path.endswith("GenerarComprobante.htm") and llamadas[n:].count("api/GenerarComprobante.htm") == 1:
         _set("03", "B003-248734", "02")  # SFS terminó de firmar entre pasadas
     return orig(base_url, path, payload)

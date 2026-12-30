@@ -266,13 +266,38 @@ estado que SFS ya tiene de ese comprobante (código en `app/reenvio.py`):
 | ninguno, pendiente o en proceso | flujo normal |
 | aceptado, enviado, anulado | **no reenvía nada**; devuelve el estado actual (idempotente) |
 | `rechazado` | limpia el comprobante en SFS y lo **reenvía** (SUNAT no lo registró) |
-| `error`, factura/nota | **pregunta antes a SUNAT** (consulta integrada): si ya lo tiene, responde `enviado` y no reenvía; si no existe, limpia y reenvía; si no pudo confirmar, **502** y no reenvía |
+| `error`, factura/nota | **pregunta antes a SUNAT** (consulta integrada): si ya lo tiene, responde `aceptado` (o `enviado`, sin el XML firmado o si está de baja) y no reenvía; si no existe, limpia y reenvía; si no pudo confirmar, `error` con `codigo_error: NO_VERIFICABLE` y no reenvía |
+| `generado`, factura/nota, con un envío que quedó sin respuesta | igual que `error` |
+| sin aceptar y con el plazo vencido | no lo envía: `anulado` (una factura o nota, solo si SUNAT confirma que no la tiene) |
+| boleta que ya va en un resumen aceptado o en proceso | responde el estado de ese resumen, sin firmarla de nuevo |
 | `error`, boleta | limpia y vuelve a generar (la boleta nunca sale sola a SUNAT, el error es de firma) |
 
 Sin esta limpieza SFS devolvía la fila vieja sin enviar nada, aunque el dato ya se
 hubiera corregido. Un comprobante aceptado nunca se reinicia. La verificación de un
 `error` requiere las credenciales de consulta integrada (`consulta_integrada` en
-`empresas.yaml`); sin ellas el reintento responde 502 en vez de arriesgar un duplicado.
+`empresas.yaml`); sin ellas el reintento responde `NO_VERIFICABLE` en vez de arriesgar un duplicado.
+
+### Un comprobante trabado no detiene a los demás
+
+Quien envía una cola se guía por el código HTTP:
+
+- **`201` con `estado: "error"`**: el problema es de ese comprobante; seguir con el siguiente.
+- **`503`**: el SFS de la empresa no está disponible; ninguno puede salir.
+
+`app/sfs_cliente.py` los distingue: tras un timeout o un HTTP 5xx prueba si SFS sigue vivo. Si lo
+está, la falla se atribuye al documento, salvo que sean 3 distintos seguidos sin ningún éxito.
+
+Un comprobante que no se pudo verificar o procesar queda **en espera** 15 min, 30 min, 1 h y luego
+2 h (`app/verificaciones.py`, tabla `verificaciones` en la SQLite de reintentos). Entretanto el
+`POST` responde lo mismo con `reintentar_despues_seg`, sin tocar SFS ni SUNAT, y el ciclo automático
+tampoco lo consulta. Cambiar la fecha, el total, el receptor o la credencial de consulta anula la
+espera. Lo que SUNAT confirma se guarda y no se vuelve a preguntar.
+
+**Alertas** (`app/alertas.py`): `CREDENCIAL_RECHAZADA`, `NO_VERIFICABLE`, `SFS_DOCUMENTO` y
+`SERVICIO_NO_DISPONIBLE`, como máximo una por tipo y empresa cada hora. Van al log y a `/rechazos`
+(`origen=alerta`) y, si se define `FACTURADOR_API_ALERTAS_URL`, como `POST` JSON a esa dirección.
+
+`deploy/lista_previa.py` lista, sin modificar nada, los comprobantes abiertos y cómo quedarían.
 
 ## Reintento automático de comprobantes fallidos
 
@@ -288,11 +313,12 @@ que esté en `error`/`rechazado`.
 
 **Antes de cada reenvío se le pregunta a SUNAT** (consulta integrada) si ya tiene el
 comprobante: si lo tiene, se da por resuelto y no se manda de nuevo; si no pudo confirmar,
-cuenta como intento fallido y no se envía a ciegas. Un solo envío a la vez por comprobante:
+cuenta como intento fallido, no se envía a ciegas y queda en espera (ver arriba). Un solo envío a la vez por comprobante:
 el reintento cede si en ese momento está entrando el `POST` de quien factura.
 
-**Plazo de envío (3 días).** Un comprobante solo se envía hasta 3 días después de su emisión
-(`FACTURADOR_API_PLAZO_ENVIO_DIAS`). Pasado el plazo, a una factura o nota que sigue en
+**Plazo de envío.** Una factura o nota solo se envía hasta 3 días después de su emisión
+(`FACTURADOR_API_PLAZO_ENVIO_DIAS`), también la que llega por primera vez; una boleta entra al
+resumen hasta 7 días después (`FACTURADOR_API_PLAZO_BOLETA_DIAS`). Pasado el plazo, a una factura o nota que sigue en
 `error`/`rechazado` se le pregunta a SUNAT: si **ya la tiene**, queda `resuelto`; si **no la
 tiene**, se **anula** (`IND_SITU='05'` en SFS, con el motivo en `des_obse`, y estado `anulado` en
 `/reintentos`) y deja de reenviarse; si SUNAT no pudo confirmar, no se anula nada y se vuelve a
@@ -331,10 +357,10 @@ medianoche de Lima (`FACTURADOR_API_RESUMEN_HORA`, por defecto `00:10`; código 
 `POST /empresas/{ruc}/resumenes-diarios`: el endpoint sigue existiendo y es compatible (si alguien
 lo llama de más responde "No hay boletas…").
 
-Cada corrida, por empresa: (1) **anula** las boletas pendientes cuyo plazo de 3 días venció (un
+Cada corrida, por empresa: (1) **anula** las boletas pendientes cuyo plazo de 7 días venció (un
 resumen declara una sola fecha y SUNAT lo rechazaría entero); (2) arma y envía **un resumen por
 cada fecha pendiente**; (3) deja el resumen que SFS dé en error o rechazado en `/reintentos` como
-`manual`. Si la corrida falla (SFS caído) se repite cada 10 min, hasta 5 veces ese día, y si no
+`manual`, y sigue con las demás fechas. Si la corrida falla (SFS caído) se repite cada 10 min, hasta 5 veces ese día, y si no
 queda en `manual` y se vuelve a intentar al día siguiente. El ticket de cada resumen lo resuelve
 solo el ciclo de reintentos.
 
@@ -375,7 +401,7 @@ Respuestas del POST con `anulada: true`:
 | Caso | Respuesta |
 |---|---|
 | La boleta todavía no entró en un resumen, o su resumen no está aceptado | 409 (reintentar más tarde) |
-| El próximo resumen saldría fuera del plazo de envío (`FACTURADOR_API_PLAZO_ENVIO_DIAS`) | 422 |
+| El próximo resumen saldría fuera del plazo de envío (`FACTURADOR_API_PLAZO_ANULACION_DIAS`, 3) | 422 |
 | `anulada` en algo que no es boleta | 422 |
 | Registrada (o ya pedida antes) | 201 con `estado` `baja_pendiente` / `baja_enviada` / `baja_aceptada` |
 

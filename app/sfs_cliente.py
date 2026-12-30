@@ -16,22 +16,68 @@ Excepción (2026-11-28): con bandejas grandes esa lista llega incompleta, así q
 documento no aparece se lee su estado de la SQLite de SFS (ver _fila_o_bd) antes de
 dar error.
 """
+import http.client
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
 
-from . import consultas
+from . import consultas, tiempo
 
 _TIMEOUT_SEG = 30
 _ESPERA_XML_SEG = 2  # mismo valor que config.py: tiempo que tarda SFS en generar el XML tras registrarlo
 
 
+_TIMEOUT_PRUEBA_SEG = 10  # para saber si SFS sigue vivo tras una respuesta dudosa
+# Documentos distintos seguidos sin respuesta (con SFS vivo) que alcanzan para decir que el
+# problema es del servicio y no de cada comprobante.
+MAX_DOCUMENTOS_DUDOSOS = 3
+_ENVIAR = "api/enviarXML.htm"
+
+
 class SfsError(Exception):
-    """SFS no respondió, o respondió algo que no se pudo interpretar."""
+    """SFS no pudo procesar el documento. Ver las dos clases de abajo.
+
+    envio_intentado: si se llegó a llamar a enviarXML, SUNAT pudo haberlo recibido y hay
+    que preguntarle antes de dar el envío por perdido.
+    documento_dudoso: el fallo pudo ser de este documento, así que también él debe esperar."""
+    envio_intentado = True
+    documento_dudoso = False
 
 
-def _post(base_url: str, path: str, payload: dict) -> dict:
+class SfsNoDisponible(SfsError):
+    """El servicio no responde: ningún comprobante de la empresa puede salir ahora."""
+
+
+class SfsDocumento(SfsError):
+    """SFS funciona, pero no pudo con ESTE documento: los demás pueden seguir."""
+    documento_dudoso = True
+
+
+class _Dudoso(Exception):
+    """Sin respuesta útil, y no se sabe si por el servicio o por el documento."""
+
+
+_dudosos: dict[str, set] = {}   # base_url -> documentos sin respuesta desde el último éxito
+_lock_dudosos = threading.Lock()
+
+
+def _exito(base_url: str) -> None:
+    with _lock_dudosos:
+        _dudosos.pop(base_url, None)
+
+
+def _anotar_dudoso(base_url: str, documento: tuple) -> int:
+    with _lock_dudosos:
+        documentos = _dudosos.setdefault(base_url, set())
+        documentos.add(documento)
+        return len(documentos)
+
+
+def _post(base_url: str, path: str, payload: dict, timeout: float = _TIMEOUT_SEG,
+          reserva: float = tiempo.RESERVA_CONSULTA_SEG) -> dict:
+    """SfsNoDisponible si no se pudo ni conectar; _Dudoso si conectó y no respondió bien."""
     url = f"{base_url}/{path}"
     req = urllib.request.Request(
         url,
@@ -40,12 +86,48 @@ def _post(base_url: str, path: str, payload: dict) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT_SEG) as r:
+        with urllib.request.urlopen(req, timeout=tiempo.acotar(timeout, reserva)) as r:
             return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code < 500:
+            raise SfsNoDisponible(f"SFS no disponible en {url}: {e}") from e
+        raise _Dudoso(f"SFS respondió HTTP {e.code} en {path}") from e
     except urllib.error.URLError as e:
-        raise SfsError(f"SFS no disponible en {url}: {e}") from e
-    except json.JSONDecodeError as e:
-        raise SfsError(f"Respuesta de SFS no es JSON válido ({url}): {e}") from e
+        if isinstance(e.reason, (TimeoutError, ConnectionResetError)):
+            raise _Dudoso(f"SFS no respondió a tiempo en {path}: {e.reason}") from e
+        raise SfsNoDisponible(f"SFS no disponible en {url}: {e}") from e
+    except (OSError, http.client.HTTPException, tiempo.SinTiempo) as e:   # TimeoutError y cortes al leer
+        raise _Dudoso(f"SFS no respondió a tiempo en {path}: {e}") from e
+    except ValueError as e:   # JSON o texto ilegible
+        raise _Dudoso(f"Respuesta de SFS no es JSON válido ({path}): {e}") from e
+
+
+def _post_documento(base_url: str, path: str, payload: dict) -> dict:
+    """
+    _post de un documento. Una respuesta dudosa se aclara probando si SFS sigue vivo: si no
+    lo está, SfsNoDisponible; si lo está, SfsDocumento, salvo que ya sean varios documentos
+    seguidos en la misma situación.
+    """
+    enviando = path == _ENVIAR
+    try:
+        return _post(base_url, path, payload)
+    except SfsNoDisponible as e:
+        e.envio_intentado = False   # no hubo conexión: nada salió
+        raise
+    except _Dudoso as e:
+        try:
+            vivo = sincronizar_bandeja(base_url, timeout=_TIMEOUT_PRUEBA_SEG, reserva=0)
+        except SfsNoDisponible:
+            vivo = False
+        documento = (payload["num_ruc"], payload["tip_docu"], payload["num_docu"])
+        if vivo and _anotar_dudoso(base_url, documento) < MAX_DOCUMENTOS_DUDOSOS:
+            error = SfsDocumento(str(e))
+        else:
+            error = SfsNoDisponible(str(e))
+            error.documento_dudoso = vivo
+        error.envio_intentado = enviando
+        raise error from e
+
 
 
 def _fila_documento(respuesta: dict, ruc: str, tipo: str, numero: str) -> dict | None:
@@ -70,11 +152,15 @@ def _fila_o_bd(respuesta: dict, bd_path: str | None, ruc: str, tipo: str, numero
     return fila
 
 
-def sincronizar_bandeja(base_url: str) -> bool:
+def sincronizar_bandeja(base_url: str, timeout: float = _TIMEOUT_SEG,
+                        reserva: float = tiempo.RESERVA_CONSULTA_SEG) -> bool:
     """Fuerza a SFS a releer su carpeta DATA. Ver el docstring largo del equivalente
     en sfs/api.py:sincronizar_bandeja_sfs — resume por qué hace falta este endpoint
-    puntual y no otro."""
-    r = _post(base_url, "api/ActualizarPantalla.htm", {})
+    puntual y no otro. No depende de ningún documento: si falla, SFS no está disponible."""
+    try:
+        r = _post(base_url, "api/ActualizarPantalla.htm", {}, timeout, reserva)
+    except _Dudoso as e:
+        raise SfsNoDisponible(str(e)) from e
     return r.get("validacion") == "EXITO"
 
 
@@ -92,26 +178,35 @@ def generar(base_url: str, ruc: str, tipo: str, numero: str, bd_path: str | None
     """
     payload = {"num_ruc": ruc, "tip_docu": tipo, "num_docu": numero}
 
-    if not sincronizar_bandeja(base_url):
-        raise SfsError("SFS no pudo releer su carpeta DATA (ActualizarPantalla.htm falló).")
+    try:
+        if not sincronizar_bandeja(base_url):
+            raise SfsNoDisponible("SFS no pudo releer su carpeta DATA (ActualizarPantalla.htm falló).")
+    except SfsNoDisponible as e:
+        e.envio_intentado = False
+        raise
 
-    r = _post(base_url, "api/GenerarComprobante.htm", payload)
+    r = _post_documento(base_url, "api/GenerarComprobante.htm", payload)
     fila = _fila_o_bd(r, bd_path, ruc, tipo, numero)
     if fila is None:
-        raise SfsError(f"SFS no registró el documento {numero} en su bandeja tras generarlo.")
+        error = SfsDocumento(f"SFS no registró el documento {numero} en su bandeja tras generarlo.")
+        error.envio_intentado = False
+        raise error
 
     # Primera pasada: SFS solo registró el archivo (ind_situ sigue '01'), el XML se
     # genera en una segunda pasada interna — igual que documenta sfs/api.py. Un
     # segundo intento después de una espera corta resuelve esto en la práctica.
     if fila.get("ind_situ") == "01":
         time.sleep(_ESPERA_XML_SEG)
-        r = _post(base_url, "api/GenerarComprobante.htm", payload)
+        r = _post_documento(base_url, "api/GenerarComprobante.htm", payload)
         fila = _fila_o_bd(r, bd_path, ruc, tipo, numero) or fila
 
+    if tipo in TIPOS_SIN_ENVIO_INDIVIDUAL:
+        _exito(base_url)
     return fila
 
 
-def generar_y_enviar(base_url: str, ruc: str, tipo: str, numero: str, bd_path: str | None = None) -> dict:
+def generar_y_enviar(base_url: str, ruc: str, tipo: str, numero: str, bd_path: str | None = None,
+                     al_enviar=None) -> dict:
     """
     generar() + enviar a SUNAT. NO usar para tipo="03" (boleta) — ver
     TIPOS_SIN_ENVIO_INDIVIDUAL: el daemon original (aplicacion/ciclo_generacion.py,
@@ -123,15 +218,22 @@ def generar_y_enviar(base_url: str, ruc: str, tipo: str, numero: str, bd_path: s
     Para factura/nota, enviarXML.htm es síncrono: SUNAT responde en la misma
     llamada (confirmado en la migración: ind_situ pasó directo a '11' - CDR
     descargado - en el mismo request).
+
+    `al_enviar()` se llama justo antes de enviarXML: deja constancia de que el comprobante
+    pudo salir, por si la respuesta no llega (ver app/verificaciones.py).
     """
     fila = generar(base_url, ruc, tipo, numero, bd_path=bd_path)
     if fila.get("ind_situ") != "02":
         # No llegó a "XML generado": no tiene sentido pedirle a SFS que envíe algo
         # que no firmó. des_obse ya trae el motivo (p.ej. "Error al firma archivo XML").
+        _exito(base_url)
         return fila
 
     payload = {"num_ruc": ruc, "tip_docu": tipo, "num_docu": numero}
-    r = _post(base_url, "api/enviarXML.htm", payload)
+    if al_enviar:
+        al_enviar()
+    r = _post_documento(base_url, _ENVIAR, payload)
+    _exito(base_url)
     # Sin la fila en la respuesta, la SQLite dice el estado real tras el envío (si no,
     # se devolvería el '02' de antes de enviar aunque SUNAT ya lo haya aceptado).
     return _fila_o_bd(r, bd_path, ruc, tipo, numero) or fila

@@ -37,7 +37,7 @@ import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 
-from . import archivos, consulta_integrada, consultas, errores, rechazos, reenvio, sfs_cliente, ticket_resumen
+from . import archivos, consulta_integrada, consultas, errores, rechazos, reenvio, sfs_cliente, ticket_resumen, verificaciones
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,9 @@ TIPO_RESUMEN = "RC"
 # Días desde la emisión durante los que SUNAT recibe el comprobante. Pasado el plazo, si
 # SUNAT no lo tiene, ya no hay forma de enviarlo: se da por anulado.
 PLAZO_ENVIO_DIAS = _entero_de_entorno("FACTURADOR_API_PLAZO_ENVIO_DIAS", 3)
+# El de las boletas, que van en el resumen diario: 7 días desde la emisión cuando se emite con
+# el SFS (R.S. 114-2019/SUNAT, art. 12-A).
+PLAZO_BOLETA_DIAS = _entero_de_entorno("FACTURADOR_API_PLAZO_BOLETA_DIAS", 7)
 
 ACTIVO, MANUAL, RESUELTO, ANULADO = "activo", "manual", "resuelto", "anulado"
 
@@ -105,14 +108,14 @@ def _ahora() -> int:
 
 
 @contextmanager
-def bloqueo(ruc: str, codigo: str, esperar: bool = True):
+def bloqueo(ruc: str, codigo: str, esperar: bool = True, maximo_seg: float = -1):
     """Un solo envío a la vez por comprobante: el POST de quien factura y el reintento
     automático no deben mandar el mismo a SUNAT a la vez. Con esperar=False cede (False)
-    si ya hay otro enviándolo."""
+    si ya hay otro enviándolo; con maximo_seg cede tras esperar ese tiempo."""
     clave = (ruc, codigo)
     with _lock_bloqueos:
         candado = _bloqueos.setdefault(clave, threading.Lock())
-    obtenido = candado.acquire(blocking=esperar)
+    obtenido = candado.acquire(blocking=esperar, timeout=maximo_seg if esperar else -1)
     try:
         yield obtenido
     finally:
@@ -177,6 +180,39 @@ def _nuevo(ruc: str, d: dict) -> dict:
             "ultimo_intento": None, "ultimo_error": d["des_obse"], "motivo": None}
 
 
+def dias_vencido(tipo: str, fecha: datetime) -> int:
+    """Días desde la emisión si el plazo para enviarlo a SUNAT ya venció; 0 si no."""
+    dias = (datetime.fromtimestamp(_ahora(), _LIMA).date() - fecha.date()).days
+    return dias if dias > _plazo(tipo) else 0
+
+
+def _plazo(tipo: str) -> int:
+    return PLAZO_BOLETA_DIAS if tipo in sfs_cliente.TIPOS_SIN_ENVIO_INDIVIDUAL else PLAZO_ENVIO_DIAS
+
+
+def motivo_anulado(ruc: str, tipo: str, numero: str) -> str | None:
+    """El motivo con que se anuló, si se anuló (también sin fila en SFS que lo recuerde)."""
+    filas = _seleccionar("SELECT motivo FROM reintentos WHERE ruc=? AND tipo=? AND numero=? AND estado=?",
+                         (ruc, tipo, numero, ANULADO))
+    return filas[0]["motivo"] if filas else None
+
+
+def anular_vencido(empresa, tipo: str, numero: str, fecha: datetime, dias: int, error: str = "") -> str:
+    """Da por anulado un comprobante vencido que SUNAT no tiene: en la bandeja de SFS (si
+    está) y en este seguimiento. No comunica nada a SUNAT. Devuelve el motivo."""
+    ruc = empresa.ruc
+    motivo = (f"Anulado: {reenvio.MARCA_VENCIDO} de {_plazo(tipo)} días para enviarlo a SUNAT "
+              f"(emitido el {fecha:%d/%m/%Y}, {dias} días) y SUNAT no lo tiene")
+    if error and error != "-":
+        motivo += f". Último error: {error}"
+    motivo = motivo[:250]   # lo que cabe en DES_OBSE
+    consultas.anular_documento(empresa.bd_path, ruc, tipo, numero, motivo, estados=reenvio.ESTADOS_ABIERTOS)
+    verificaciones.limpiar(ruc, tipo, numero)
+    registrar_anulado(ruc, tipo, numero, motivo, error)
+    logger.warning("%s %s-%s: %s", ruc, tipo, numero, motivo)
+    return motivo
+
+
 def _atender_vencido(empresa, d: dict, previo: dict | None) -> bool:
     """Si el plazo de envío del comprobante ya venció, lo resuelve y devuelve True: SUNAT ya
     lo tiene (resuelto) o no lo tiene y entonces se anula. Si no venció, o SUNAT no pudo
@@ -186,14 +222,11 @@ def _atender_vencido(empresa, d: dict, previo: dict | None) -> bool:
     if cabecera is None:
         return False
     fecha, total = cabecera
-    hoy = datetime.fromtimestamp(_ahora(), _LIMA).date()
-    dias = (hoy - fecha.date()).days
-    if dias <= PLAZO_ENVIO_DIAS:
+    dias = dias_vencido(tipo, fecha)
+    if not dias or _sin_verificar(empresa, tipo, numero):
         return False
 
-    serie, correlativo = numero.split("-", 1) if "-" in numero else ("0000", numero)
-    estado_sunat, detalle = consulta_integrada.consultar_comprobante(
-        empresa, ruc, tipo, serie, correlativo, fecha, total)
+    estado_sunat, detalle = verificaciones.consultar(empresa, tipo, numero, fecha, total, automatico=True)
     fila = previo or _nuevo(ruc, d)
     if estado_sunat in (consulta_integrada.ACEPTADO, consulta_integrada.ANULADO):
         _a_resuelto(fila, f"SUNAT ya lo tiene ({estado_sunat}: {detalle})", d["des_obse"])
@@ -203,16 +236,21 @@ def _atender_vencido(empresa, d: dict, previo: dict | None) -> bool:
     with bloqueo(ruc, f"{tipo}-{numero}", esperar=False) as libre:
         if not libre:
             return True   # lo está enviando otro; se ve en el próximo ciclo
-        motivo = (f"Anulado: venció el plazo de {PLAZO_ENVIO_DIAS} días para enviarlo a SUNAT "
-                  f"(emitido el {fecha:%d/%m/%Y}, {dias} días) y SUNAT no lo tiene")
-        if not consultas.anular_documento(empresa.bd_path, ruc, tipo, numero, motivo):
-            return False
-        fila.update(estado=ANULADO, proximo_intento=None, motivo=motivo, ultimo_error=d["des_obse"])
-        _guardar(fila)
-        logger.warning("%s %s-%s: %s", ruc, tipo, numero, motivo)
-        rechazos.registrar(ruc, f"{tipo}-{numero}", "anulado", d["des_obse"], "reintento",
-                           detalle={"motivo": motivo, "dias": dias})
+        actual = consultas.consultar_estado(empresa.bd_path, ruc, tipo, numero)
+        if actual is None or actual["ind_situ"] not in ("06", "10"):
+            return False   # cambió mientras se consultaba
+        anular_vencido(empresa, tipo, numero, fecha, dias, d["des_obse"])
     return True
+
+
+def _sin_verificar(empresa, tipo: str, numero: str) -> bool:
+    """¿Hay que dejar para más tarde la consulta a SUNAT? Sí si este comprobante está en espera
+    por no haberse podido verificar, o si SUNAT ya no respondió varias veces en este ciclo."""
+    if verificaciones.confirmado(empresa.ruc, tipo, numero):
+        return False
+    espera = verificaciones.en_espera(empresa, tipo, numero)
+    return (verificaciones.sunat_caida_en_ciclo()
+            or bool(espera and espera["motivo"] == verificaciones.NO_VERIFICABLE))
 
 
 def _debe_alta(previo: dict | None, d: dict) -> bool:
@@ -301,9 +339,13 @@ def _reintentar(empresa, fila: dict) -> None:
                   fila["ultimo_error"] or "")
         return
     fecha, total = cabecera
+    if _sin_verificar(empresa, tipo, numero):
+        return   # no cuenta como intento: sigue activo y se ve en los próximos ciclos
 
-    accion, detalle = reenvio.preparar(empresa, ruc, tipo, numero, fecha, total)
-    if accion == reenvio.YA_EN_SUNAT:
+    accion, detalle = reenvio.preparar(empresa, ruc, tipo, numero, fecha, total, automatico=True)
+    if accion == reenvio.ANULADO_POR_PLAZO:
+        return   # anular_vencido ya dejó cerrado el seguimiento
+    if accion in (reenvio.YA_EN_SUNAT, reenvio.BAJA_EN_SUNAT):
         en_sfs = consultas.consultar_estado(empresa.bd_path, ruc, tipo, numero)
         _a_resuelto(fila, f"SUNAT ya lo tiene ({detalle})", en_sfs["des_obse"] if en_sfs else None)
         return
@@ -312,7 +354,7 @@ def _reintentar(empresa, fila: dict) -> None:
         return
 
     try:
-        resultado = sfs_cliente.generar_y_enviar(empresa.sfs_base_url, ruc, tipo, numero, bd_path=empresa.bd_path)
+        resultado = reenvio.enviar(empresa, tipo, numero)
     except sfs_cliente.SfsError as e:
         _intento_fallido(fila, f"SFS no disponible: {e}")
         return

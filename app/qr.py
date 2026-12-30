@@ -11,6 +11,8 @@ el monto en letras, no para el QR — así que lo arma facturador-api.
 import os
 import xml.etree.ElementTree as ET
 
+from datetime import datetime
+
 from dominio.comprobante import _nombre_base
 
 _NS_DS = "{http://www.w3.org/2000/09/xmldsig#}"
@@ -28,6 +30,43 @@ def extraer_hash(firma_dir: str, ruc_emisor: str, tipo: str, numero: str) -> str
         return None
     digest = root.find(f".//{_NS_DS}DigestValue")
     return digest.text if digest is not None else None
+
+
+def _texto(nodo, *ruta) -> str | None:
+    """Texto del primer descendiente por nombre local, sin atarse a los prefijos del XML."""
+    for nombre in ruta:
+        nodo = next((h for h in nodo if h.tag.rsplit("}", 1)[-1] == nombre), None)
+        if nodo is None:
+            return None
+    return (nodo.text or "").strip() or None
+
+
+def leer_xml(firma_dir: str, ruc_emisor: str, tipo: str, numero: str) -> dict | None:
+    """Los datos que declara el XML firmado: fecha, total, igv, receptor, hash y el qr ya
+    armado. None si no hay XML o le falta alguno."""
+    try:
+        raiz = ET.parse(os.path.join(firma_dir, f"{_nombre_base(ruc_emisor, tipo, numero)}.xml")).getroot()
+        total = _texto(raiz, "LegalMonetaryTotal", "PayableAmount") or _texto(raiz, "RequestedMonetaryTotal", "PayableAmount")
+        fecha = datetime.strptime(_texto(raiz, "IssueDate"), "%Y-%m-%d")
+        total, igv = float(total), float(_texto(raiz, "TaxTotal", "TaxAmount"))
+    except (OSError, ET.ParseError, TypeError, ValueError):
+        return None
+    nodo = raiz
+    for nombre in ("AccountingCustomerParty", "Party", "PartyIdentification", "ID"):
+        nodo = next((h for h in nodo if h.tag.rsplit("}", 1)[-1] == nombre), None)
+        if nodo is None:
+            return None
+    digest = raiz.find(f".//{_NS_DS}DigestValue")
+    if digest is None or not digest.text:
+        return None
+    serie, correlativo = numero.split("-", 1) if "-" in numero else ("0000", numero)
+    tipo_doc, num_doc = nodo.get("schemeID") or "0", (nodo.text or "").strip()
+    return {
+        "fecha": fecha, "total": total, "igv": igv, "hash": digest.text,
+        "qr": construir(ruc_emisor=ruc_emisor, tipo=tipo, serie=serie, correlativo=correlativo, igv=igv, total=total,
+                        fecha_emision=f"{fecha:%Y-%m-%d}", tipo_doc_receptor=tipo_doc, num_doc_receptor=num_doc,
+                        hash_=digest.text),
+    }
 
 
 def construir(

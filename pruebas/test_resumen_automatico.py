@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient
 
+import app.anulaciones as anulaciones
 import app.configuracion as configuracion
 import app.main as main_mod
 import app.registro_resumenes as registro
@@ -118,15 +119,15 @@ reloj[0] += 86400
 boleta("B001-000010", 1); boleta("B001-000011", 9)
 enviados.clear()
 auto.ciclo_empresa(empresa)
-assert fila("03", "B001-000011")[0] == "05" and "venció el plazo de 3 días" in fila("03", "B001-000011")[1]
+assert fila("03", "B001-000011")[0] == "05" and "venció el plazo de 7 días" in fila("03", "B001-000011")[1]
 assert [i["codigo"] for i in reintentos.listar(RUC, "anulado")] == ["03-B001-000011"]
 assert len(enviados) == 1 and "B001-000011" not in sum((r["boletas"] for r in registro.listar(RUC)), [])
 print("5. Boleta vencida: anulada y fuera del resumen OK")
 
 # Desde aquí el reloj falso se adelanta un día por paso, pero resumenes.py sigue usando la fecha real para
-# decidir qué boletas son "de hoy". Con el plazo de 3 días las boletas de los pasos 6-8 vencerían por el
+# decidir qué boletas son "de hoy". Con el plazo de 7 días las boletas de los pasos 6-8 vencerían por el
 # reloj del test; se amplía el plazo para que estos pasos prueben los reintentos del resumen, no el plazo.
-reintentos.PLAZO_ENVIO_DIAS = 10
+reintentos.PLAZO_BOLETA_DIAS = anulaciones.PLAZO_DIAS = 20
 
 # 6) SFS caído: reintenta cada 10 min, 3 veces como máximo ese día, y deja el caso en manual.
 reloj[0] += 86400
@@ -171,7 +172,7 @@ open(os.path.join(data_dir, f"{RUC}-RC-20260101-001.RDI"), "w", encoding="utf-8"
     "2025-12-31|2026-01-01|03|B009-000001|0|0|PEN|1.00|0.00|0.00|0.00|0.00|0.00|1.18|||||||||1|\n"
     "2025-12-31|2026-01-01|03|B009-000002|0|0|PEN|1.00|0.00|0.00|0.00|0.00|0.00|1.18|||||||||1|\n")
 assert registro.reconstruir(empresa, ["RC-20260101-001", "RC-20260101-999"]) == 1
-assert registro.rc_de_boleta(RUC, "B009-000002") == "RC-20260101-001"
+assert registro.declaracion(empresa, "B009-000002") == ("en_proceso", "RC-20260101-001")
 assert registro.reconstruir(empresa, ["RC-20260101-001"]) == 0, "no duplica"
 print("9. Reconstrucción desde .RDI OK")
 
@@ -189,7 +190,7 @@ def anular(numero, tipo="BOLETA"):
 
 r = anular("B001-000999")
 assert r.status_code == 409 and "todavía no fue declarada" in r.json()["detail"], r.text
-rc1_num = registro.rc_de_boleta(RUC, "B001-000001")
+rc1_num = registro.declaracion(empresa, "B001-000001")[1]
 r = anular("B001-000001")
 assert r.status_code == 409 and "todavía no está aceptado" in r.json()["detail"], r.text
 assert anular("F001-000001", "FACTURA").status_code == 422
@@ -210,7 +211,7 @@ rdi = open(os.path.join(data_dir, f"{RUC}-{res['numeracion_rc']}.RDI".replace("-
 linea_anulada = next(l for l in rdi.splitlines() if "|B001-000001|" in l)
 assert linea_anulada.endswith("|3|") and "|8.47|" in linea_anulada and "|10.00|" in linea_anulada, linea_anulada
 assert next(l for l in rdi.splitlines() if "|B001-000030|" in l).endswith("|1|")
-assert registro.rc_de_boleta(RUC, "B001-000001") == rc1_num, "la boleta sigue apuntando a su primer RC"
+assert registro.declaracion(empresa, "B001-000001")[1] == rc1_num, "la boleta sigue apuntando a su primer RC"
 assert client.get(f"/empresas/{RUC}/comprobantes/03-B001-000001").json()["estado"] == "baja_enviada"
 set_situ(res["numeracion_rc"], "03")
 r = client.get(f"/empresas/{RUC}/comprobantes/03-B001-000001")
@@ -224,18 +225,18 @@ except resumenes_mod.SinPendientes:
     pass
 print("10c. El resumen lleva la anulación con estado 3 y el GET sigue su veredicto OK")
 
-plazo = reintentos.PLAZO_ENVIO_DIAS
-reintentos.PLAZO_ENVIO_DIAS = 0
+plazo = anulaciones.PLAZO_DIAS
+anulaciones.PLAZO_DIAS = 0
 r = anular("B001-000002")
 assert r.status_code == 422 and "plazo" in r.json()["detail"], r.text
-reintentos.PLAZO_ENVIO_DIAS = plazo
+anulaciones.PLAZO_DIAS = plazo
 print("10d. Anulación fuera de plazo rechazada OK")
 
 open(os.path.join(data_dir, f"{RUC}-RC-20260102-001.RDI"), "w", encoding="utf-8").write(
     "2025-12-31|2026-01-02|03|B009-000001|0|0|PEN|1.00|0.00|0.00|0.00|0.00|0.00|1.18|||||||||3|\n"
     "2026-01-01|2026-01-02|03|B009-000003|0|0|PEN|1.00|0.00|0.00|0.00|0.00|0.00|1.18|||||||||1|\n")
 assert registro.reconstruir(empresa, ["RC-20260102-001"]) == 1
-assert registro.rc_de_boleta(RUC, "B009-000001") == "RC-20260101-001", "una línea con estado 3 no se registra como declarada"
-assert registro.rc_de_boleta(RUC, "B009-000003") == "RC-20260102-001"
+assert registro.declaracion(empresa, "B009-000001")[1] == "RC-20260101-001", "una línea con estado 3 no se registra como declarada"
+assert registro.declaracion(empresa, "B009-000003")[1] == "RC-20260102-001"
 print("10e. La reconstrucción ignora las líneas con estado 3 OK")
 print("TODO OK")

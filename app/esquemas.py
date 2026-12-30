@@ -90,6 +90,7 @@ class ComprobanteAceptado(BaseModel):
     descripcion_error: Optional[str] = Field(None, description="Qué significa codigo_error, según el catálogo de SUNAT que lleva SFS; null si no hay código o no está en el catálogo")
     xml: Optional[str] = Field(None, description="XML UBL firmado, en texto plano. Solo con ?incluir=xml, y solo si ya se firmó")
     cdr: Optional[str] = Field(None, description="XML de la respuesta de SUNAT (CDR), en texto plano. Solo con ?incluir=cdr, y solo si ya llegó")
+    reintentar_despues_seg: Optional[int] = Field(None, description="Solo con codigo_error EN_PROCESO, NO_VERIFICABLE o SFS_DOCUMENTO: segundos hasta que valga la pena repetir el POST; antes se responde lo mismo")
 
 
 class EstadoComprobante(BaseModel):
@@ -98,6 +99,8 @@ class EstadoComprobante(BaseModel):
     des_obse: str
     fec_gene: Optional[str] = None
     fec_envi: Optional[str] = None
+    hash: Optional[str] = Field(None, description="DigestValue del XML firmado; null si todavía no se firmó o ya no está")
+    qr: Optional[str] = Field(None, description="Los 10 campos del QR de SUNAT, separados por '|'; null si todavía no se firmó o ya no está")
     codigo_error: Optional[str] = Field(None, description="Código de error de SUNAT si el estado es rechazado/error y el texto trae uno")
     descripcion_error: Optional[str] = Field(None, description="Qué significa codigo_error, según el catálogo de SUNAT que lleva SFS; null si no hay código o no está en el catálogo")
     xml: Optional[str] = Field(None, description="XML UBL firmado, en texto plano; disponible desde que el comprobante se firmó (antes, null)")

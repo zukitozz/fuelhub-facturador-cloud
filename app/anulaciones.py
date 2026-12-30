@@ -44,6 +44,10 @@ logger = logging.getLogger(__name__)
 _LIMA = timezone(timedelta(hours=-5))
 _lock = threading.Lock()
 
+# Plazo para informar la baja en un resumen. Aparte del de declarar boletas
+# (reintentos.PLAZO_BOLETA_DIAS), que es más largo.
+PLAZO_DIAS = reintentos._entero_de_entorno("FACTURADOR_API_PLAZO_ANULACION_DIAS", 3)
+
 PENDIENTE, DECLARADA, VENCIDA = "pendiente", "declarada", "vencida"
 
 BAJA_PENDIENTE = "baja_pendiente"
@@ -115,9 +119,8 @@ def _hoy() -> date:
 
 
 def _vencida(fecha_emision: str, dia_envio: date) -> bool:
-    """El RC que lleve la anulación tiene que salir dentro del plazo de envío del resumen
-    (el mismo que ya usa la API para las boletas, reintentos.PLAZO_ENVIO_DIAS)."""
-    return (dia_envio - date.fromisoformat(fecha_emision)).days > reintentos.PLAZO_ENVIO_DIAS
+    """El RC que lleve la anulación tiene que salir dentro de PLAZO_DIAS."""
+    return (dia_envio - date.fromisoformat(fecha_emision)).days > PLAZO_DIAS
 
 
 def _linea_original(empresa, ruc: str, rc: str, numero: str) -> dict | None:
@@ -176,15 +179,14 @@ def solicitar(empresa, ruc: str, comprobante) -> dict:
     if previa and estado_publico(empresa, previa)[0] != BAJA_RECHAZADA:
         return previa
 
-    rc = registro_resumenes.rc_de_boleta(ruc, numero)
+    situacion, rc = registro_resumenes.declaracion(empresa, numero) or (None, None)
     if rc is None:
         raise NoAnulable(
             f"La boleta {numero} todavía no fue declarada en un resumen diario; SUNAT solo acepta "
             "anularla (estado 3) después de recibirla. Reintentar cuando su resumen esté aceptado.")
-    estado_rc = consultas.consultar_estado(empresa.bd_path, ruc, "RC", rc)
-    ind_situ = estado_rc["ind_situ"] if estado_rc else ""
-    if ind_situ not in _RC_ACEPTADO:
-        legible = estados.legible(ind_situ) if estado_rc else "desconocido"
+    if situacion != registro_resumenes.ACEPTADA:
+        estado_rc = consultas.consultar_estado(empresa.bd_path, ruc, "RC", rc)
+        legible = estados.legible(estado_rc["ind_situ"]) if estado_rc else "desconocido"
         raise NoAnulable(
             f"La boleta {numero} va en el resumen {rc}, que todavía no está aceptado por SUNAT "
             f"({legible}). Reintentar cuando quede aceptado.")
@@ -195,7 +197,7 @@ def solicitar(empresa, ruc: str, comprobante) -> dict:
     if _vencida(datos["fecha_emision"], _hoy() + timedelta(days=1)):
         raise NoAnulable(
             f"La boleta {numero} (emitida el {datos['fecha_emision']}) ya no se puede anular en un "
-            f"resumen: el plazo de {reintentos.PLAZO_ENVIO_DIAS} días vence antes del próximo envío.", http=422)
+            f"resumen: el plazo de {PLAZO_DIAS} días vence antes del próximo envío.", http=422)
 
     _guardar(ruc, numero, datos["fecha_emision"], datos, rc)
     logger.info("%s 03-%s: anulación registrada; va con estado 3 en el próximo resumen", ruc, numero)
@@ -219,7 +221,7 @@ def pendientes(ruc: str, dia_envio: date) -> list[dict]:
         if vencidas:
             conexion.executemany(
                 "UPDATE anulaciones_boleta SET estado=?, detalle=? WHERE ruc=? AND numero=? AND estado=?",
-                [(VENCIDA, f"venció el plazo de {reintentos.PLAZO_ENVIO_DIAS} días sin entrar en un resumen",
+                [(VENCIDA, f"venció el plazo de {PLAZO_DIAS} días sin entrar en un resumen",
                   ruc, f["numero"], PENDIENTE) for f in vencidas])
             conexion.commit()
     for f in vencidas:
