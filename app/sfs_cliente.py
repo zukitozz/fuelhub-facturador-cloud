@@ -29,7 +29,9 @@ _TIMEOUT_SEG = 30
 _ESPERA_XML_SEG = 2  # mismo valor que config.py: tiempo que tarda SFS en generar el XML tras registrarlo
 
 
-_TIMEOUT_PRUEBA_SEG = 10  # para saber si SFS sigue vivo tras una respuesta dudosa
+# Para saber si SFS sigue vivo tras una respuesta dudosa. Con la bandeja de Pachacútec
+# ActualizarPantalla tarda de 8 a 14 s (medido el 30/12/2026): menos que esto daría falsas caídas.
+_TIMEOUT_PRUEBA_SEG = 20
 # Documentos distintos seguidos sin respuesta (con SFS vivo) que alcanzan para decir que el
 # problema es del servicio y no de cada comprobante.
 MAX_DOCUMENTOS_DUDOSOS = 3
