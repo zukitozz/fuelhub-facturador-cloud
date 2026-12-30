@@ -502,3 +502,7 @@ Correrlo una vez al día por cron en el servidor:
 # crontab -e (usuario ubuntu)
 0 3 * * * cd /home/ubuntu/facturador-api && .venv/bin/python3 deploy/mantenimiento_diario.py >> /home/ubuntu/config/mantenimiento.log 2>&1
 ```
+
+`deploy/archivar_data.py` aligera `DATA` sin borrar nada: mueve a `<ruta_base>/archivo_data/<corrida>/`
+los archivos de lo que tiene un CDR aceptado y más de 7 días de emitido. Sin argumentos solo cuenta;
+`--mover` mueve y `--deshacer <corrida>` los devuelve.

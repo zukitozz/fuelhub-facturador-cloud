@@ -11,6 +11,7 @@ acá, solo la misma receta ya probada, parametrizada por empresa.
 """
 import io
 import os
+import re
 import sqlite3
 import tarfile
 import xml.etree.ElementTree as ET
@@ -285,3 +286,10 @@ def obtener_cdr_xml(rpta_dir: str, procesados_dir: str, ruc: str, tipo: str, num
         except (zipfile.BadZipFile, ET.ParseError):
             continue
     return _cdr_en_frio(frio_dir, ruc, tipo, numero) if frio_dir else None
+
+
+def cdr_aceptado(cdr: str | None) -> bool | None:
+    """Lo que dice el CDR (0: aceptado; 4000 en adelante: aceptado con observaciones; el
+    resto, rechazo), o None si no hay CDR o no trae código."""
+    codigo = re.search(r"<(?:\w+:)?ResponseCode[^>]*>\s*(\d+)\s*<", cdr or "")
+    return None if codigo is None else int(codigo.group(1)) == 0 or int(codigo.group(1)) >= 4000

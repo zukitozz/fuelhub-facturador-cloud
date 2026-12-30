@@ -14,7 +14,6 @@ tiene una línea por boleta (ver reconstruir()).
 import json
 import logging
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -91,11 +90,11 @@ def _situacion_rc(empresa, numeracion_rc: str) -> str | None:
     proceso, para no declarar dos veces.
     """
     ruc = empresa.ruc
-    cdr = consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, "RC", numeracion_rc)
-    codigo = re.search(r"<(?:\w+:)?ResponseCode[^>]*>\s*(\d+)\s*<", cdr or "")
-    if codigo:
-        # 0: aceptado; 4000 en adelante: aceptado con observaciones; el resto, rechazo.
-        return ACEPTADA if int(codigo.group(1)) == 0 or int(codigo.group(1)) >= 4000 else RECHAZADA
+    cdr = consultas.obtener_cdr_xml(empresa.rpta_dir, empresa.procesados_dir, ruc, "RC", numeracion_rc,
+                                    frio_dir=empresa.frio_dir)
+    aceptado = consultas.cdr_aceptado(cdr)
+    if aceptado is not None:
+        return ACEPTADA if aceptado else RECHAZADA
     fila = consultas.consultar_estado(empresa.bd_path, ruc, "RC", numeracion_rc)
     if fila is None:
         return EN_PROCESO
