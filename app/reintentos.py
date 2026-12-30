@@ -37,7 +37,7 @@ import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 
-from . import archivos, consulta_integrada, consultas, errores, rechazos, reenvio, sfs_cliente, ticket_resumen, verificaciones
+from . import archivos, consulta_integrada, consultas, errores, rechazos, reenvio, registro_resumenes, sfs_cliente, ticket_resumen, verificaciones
 
 logger = logging.getLogger(__name__)
 
@@ -322,6 +322,9 @@ def _resolver_resumen(empresa, fila: dict) -> None:
     elif diagnostico.startswith(ticket_resumen.TICKET_CERRADO):
         fila.update(intentos=fila["intentos"] + 1, ultimo_intento=_ahora())
         _a_resuelto(fila, diagnostico)
+        if registro_resumenes.situacion_rc(empresa, fila["numero"]) == registro_resumenes.RECHAZADA:
+            logger.error("%s %s: SUNAT rechazó el resumen (%s)", fila["ruc"], fila["numero"], diagnostico)
+            rechazos.registrar(fila["ruc"], fila["numero"], "rechazado", diagnostico, "resumen")
     elif diagnostico.startswith(ticket_resumen.TICKET_PERDIDO):
         _a_manual(fila, "SUNAT ya no conoce el ticket: revisar el resumen en el portal", diagnostico)
     else:

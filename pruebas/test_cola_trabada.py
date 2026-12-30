@@ -529,6 +529,8 @@ assert llamadas == []
 b = "B003-000005"      # un resumen cerrado en '03' por ticket, pero con CDR de rechazo
 firmar(E1, "03", b); rc("RC-20260101-150", "03", [b], cdr="2335")
 assert get(f"03-{b}").json()["estado"] == "rechazado" and registro.declaracion(E1, b)[0] == "rechazada"
+assert next(r for r in client.get(f"/empresas/{RUC}/resumenes").json()["resumenes"]
+            if r["numeracion_rc"] == "RC-20260101-150")["estado"] == "rechazado", "la estación las vuelve a mandar"
 assert post(b, "BOLETA", dias=1).json()["estado"] == "generado", "rechazada y en plazo: se firma de nuevo"
 print("[21] En un resumen rechazado y otro aceptado: aceptado OK")
 

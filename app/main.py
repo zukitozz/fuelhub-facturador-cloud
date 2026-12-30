@@ -550,6 +550,12 @@ def listar_resumenes(
     items = []
     for r in registro_resumenes.listar(ruc, desde_epoch, limite):
         sfs = consultas.consultar_estado(empresa.bd_path, ruc, "RC", r["numeracion_rc"])
+        estado, des_obse = (estados.legible(sfs["ind_situ"]), sfs["des_obse"]) if sfs else ("desconocido", "")
+        if (estado in ("aceptado", "aceptado_con_observaciones")
+                and registro_resumenes.situacion_rc(empresa, r["numeracion_rc"]) == registro_resumenes.RECHAZADA):
+            # SFS lo muestra cerrado, pero su CDR es un rechazo: quien emitió debe saberlo para
+            # volver a mandar esas boletas (las que ya consten en otro resumen no se repiten).
+            estado, des_obse = "rechazado", "SUNAT rechazó este resumen, según su CDR"
         items.append({
             "numeracion_rc": r["numeracion_rc"],
             "codigo": f"RC-{r['numeracion_rc']}",
@@ -559,8 +565,8 @@ def listar_resumenes(
             "boletas": r["boletas"],
             # Boletas de resúmenes anteriores que este RC llevó con estado 3 (anuladas).
             "anuladas": anulaciones.de_rc(ruc, r["numeracion_rc"]),
-            "estado": estados.legible(sfs["ind_situ"]) if sfs else "desconocido",
-            "des_obse": sfs["des_obse"] if sfs else "",
+            "estado": estado,
+            "des_obse": des_obse,
         })
     return {"ruc": ruc, "total": len(items), "resumenes": items}
 

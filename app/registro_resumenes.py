@@ -83,7 +83,7 @@ ACEPTADA, EN_PROCESO, RECHAZADA = "aceptada", "en_proceso", "rechazada"
 _PRIORIDAD = {ACEPTADA: 3, EN_PROCESO: 2, RECHAZADA: 1}
 
 
-def _situacion_rc(empresa, numeracion_rc: str) -> str | None:
+def situacion_rc(empresa, numeracion_rc: str) -> str | None:
     """
     Cómo quedó un resumen: ACEPTADA, EN_PROCESO, RECHAZADA, o None si no llegó a salir ('01'/'02').
     El CDR manda sobre el estado de SFS: ticket_resumen cierra en '03' tanto un resumen
@@ -125,7 +125,7 @@ def declaraciones(empresa, numeros: list[str]) -> dict[str, tuple[str, str]]:
     mejores: dict[str, tuple[str, str]] = {}
     for fila in _consultar(sql + " ORDER BY enviado_en DESC, numeracion_rc DESC", tuple(parametros)):
         suyas = buscadas.intersection(json.loads(fila["boletas"]))
-        situacion = _situacion_rc(empresa, fila["numeracion_rc"]) if suyas else None
+        situacion = situacion_rc(empresa, fila["numeracion_rc"]) if suyas else None
         if situacion is None:
             continue
         for numero in suyas:
