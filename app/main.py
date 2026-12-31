@@ -360,10 +360,12 @@ def _procesar_comprobante(empresa, ruc: str, comprobante: ComprobanteEntrada, pe
                 hash_=hash_,
             )
 
-    # Una boleta en error nunca salió, así que nada impide volver a firmarla en cada POST, y
-    # con los mismos datos da el mismo error: se espacia. (Una factura la sigue reintentos.py.)
+    # Quien factura repite el POST cada minuto y con los mismos datos suele dar el mismo
+    # error: se espacia. En una factura o nota cada repetición es otro envío a SUNAT, y SFS
+    # puede tapar un error definitivo con uno pasajero (el 1033 de un número ya usado sale
+    # como "Error al verificar estado del ticket").
     reintentar = None
-    if tipo == "03" and ind_situ == "06":
+    if ind_situ == "06":
         reintentar = verificaciones.fallo(empresa, tipo, numero, verificaciones.SFS_DOCUMENTO,
                                           fila.get("des_obse", ""), huella)
 

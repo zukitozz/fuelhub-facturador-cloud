@@ -605,6 +605,22 @@ data(E2, "03", "B006-000002", dias=1); poner(E2, "03", "B006-000002", "02"); mun
 assert client.post(f"/empresas/{RUC2}/resumenes-diarios").status_code == 503
 print("     Resumen sin respuesta que sí salió: no se repite; SFS caído, 503 OK")
 
+reiniciar_dobles()
+n, otra = nums(2)
+mundo.docs[n] = "situ:06:Hubo un problema al invocar servicio SUNAT: Error al verificar estado del ticket"
+esperas = []
+for _ in range(240):          # cuatro horas de la estación repitiéndola cada minuto
+    r = post(n).json()
+    assert r["estado"] == "error" and r["reintentar_despues_seg"] > 0, r
+    if envios(n) > len(esperas):
+        esperas.append(r["reintentar_despues_seg"])
+    reloj[0] += 60
+assert esperas == [900, 1800, 3600, 7200, 7200], esperas
+assert post(otra).json()["estado"] == "aceptado", "las demás no esperan"
+mundo.docs.clear(); reloj[0] += 7200
+assert post(n).json()["estado"] == "aceptado" and envios(n) == 6
+print("     Error que se repite en una factura o nota: se espacia y luego sale OK")
+
 # ============================== Alertas ==============================
 reiniciar_dobles()
 mundo.credenciales_malas.add("propia")
