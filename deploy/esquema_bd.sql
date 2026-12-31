@@ -33,3 +33,5 @@ CREATE TABLE IF NOT EXISTS "ERROR"(
 );
 -- Búsquedas por estado (boletas pendientes, fallidos, cerrados): ver app/historico.py.
 CREATE INDEX IF NOT EXISTS IDX_DOCUMENTO_RUC_SITU_TIPO ON DOCUMENTO (NUM_RUC, IND_SITU, TIP_DOCU);
+-- SFS busca por NOM_ARCH cada archivo de DATA: ver app/historico.py.
+CREATE INDEX IF NOT EXISTS IDX_DOCUMENTO_NOM_ARCH ON DOCUMENTO (NOM_ARCH);

@@ -36,6 +36,7 @@ TIPOS = ("01", "07", "08")
 ESTADOS_ACEPTADOS = ("03", "04", "11", "12")
 DIAS_POR_DEFECTO = 30
 INDICE = "IDX_DOCUMENTO_RUC_SITU_TIPO"
+INDICE_ARCHIVO = "IDX_DOCUMENTO_NOM_ARCH"
 _LOTE = 500  # filas por transacción: la base de SFS queda bloqueada solo un instante cada vez
 _TIMEOUT_SEG = 30
 
@@ -53,13 +54,17 @@ def asegurar_indice(bd_path: str) -> bool:
     """Índice (NUM_RUC, IND_SITU, TIP_DOCU) en DOCUMENTO: las búsquedas por estado (boletas
     pendientes de resumen, fallidos para el reintento, cerrados para el mantenimiento)
     dejan de recorrer todas las filas de la empresa. La consulta por número ya usa la
-    llave primaria. Idempotente."""
+    llave primaria.
+    Y otro en NOM_ARCH: en cada ActualizarPantalla SFS busca así cada archivo de DATA, y sin
+    índice lee la tabla entera por archivo (Pachacútec, 31/12/2026: 9 mil filas por 5.500
+    archivos en cada comprobante, hasta agotar la CPU). Idempotente."""
     if not os.path.exists(bd_path):
         return False
     with closing(sqlite3.connect(bd_path, timeout=_TIMEOUT_SEG)) as conexion:
         with conexion:
             conexion.execute(
                 f"CREATE INDEX IF NOT EXISTS {INDICE} ON DOCUMENTO (NUM_RUC, IND_SITU, TIP_DOCU)")
+            conexion.execute(f"CREATE INDEX IF NOT EXISTS {INDICE_ARCHIVO} ON DOCUMENTO (NOM_ARCH)")
     return True
 
 
