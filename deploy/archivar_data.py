@@ -20,6 +20,7 @@ ningún resumen, o ya van en uno aceptado.
 """
 import argparse
 import os
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -36,9 +37,15 @@ DIAS = 7
 DESDE = date(2026, 11, 28)  # lo anterior lo maneja Jorge a mano
 
 
-def _cdr_ok(empresa, tipo: str, numero: str) -> bool:
-    return consultas.cdr_aceptado(consultas.obtener_cdr_xml(
-        empresa.rpta_dir, empresa.procesados_dir, empresa.ruc, tipo, numero, frio_dir=empresa.frio_dir)) is True
+def _cdr_ok(empresa, tipo: str, numero: str, emision: date | None = None) -> bool:
+    """Con `emision`, además que el CDR no sea anterior: si el número ya se había usado, SUNAT
+    devuelve la constancia del comprobante antiguo (pasó con la FC02-000021 de Pachacútec)."""
+    cdr = consultas.obtener_cdr_xml(
+        empresa.rpta_dir, empresa.procesados_dir, empresa.ruc, tipo, numero, frio_dir=empresa.frio_dir)
+    if consultas.cdr_aceptado(cdr) is not True:
+        return False
+    respuesta = re.search(r"<(?:\w+:)?ResponseDate[^>]*>\s*(\d{4}-\d{2}-\d{2})", cdr)
+    return not (emision and respuesta and date.fromisoformat(respuesta.group(1)) < emision)
 
 
 def _emision(empresa, tipo: str, numero: str) -> date | None:
@@ -78,7 +85,8 @@ def elegibles(empresa, hoy: date, dias_facturas: int = DIAS, boletas_en_error: b
             return (situacion == registro_resumenes.ACEPTADA and estados.get((tipo, numero)) not in ("01", "02")
                     and _cdr_ok(empresa, "RC", rc)
                     and qr.leer_xml(empresa.firma_dir, empresa.ruc, tipo, numero) is not None)
-        if estados.get((tipo, numero)) not in consultas._ESTADOS_CON_CDR or not _cdr_ok(empresa, tipo, numero):
+        if estados.get((tipo, numero)) not in consultas._ESTADOS_CON_CDR or not _cdr_ok(
+                empresa, tipo, numero, _emision(empresa, tipo, numero)):
             return False
         # Sin registro, sus boletas solo constan en el .RDI (ver registro_resumenes.reconstruir).
         return tipo != "RC" or registro_resumenes.existe(empresa.ruc, numero)
@@ -115,6 +123,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.deshacer and os.path.basename(args.deshacer) != args.deshacer:
         p.error("CORRIDA es solo el nombre de la carpeta")
     ahora = datetime.now(timezone(timedelta(hours=-5)))  # hora de Lima
+    print(f"--- {ahora:%Y-%m-%d %H:%M:%S} (Lima)")
     corrida = args.deshacer or f"{ahora:%Y%m%d_%H%M%S}"
     print(f"Corrida: {corrida}" if args.mover or args.deshacer else "Solo cuenta, no mueve nada")
     for empresa in configuracion.listar_empresas():

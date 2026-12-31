@@ -505,4 +505,9 @@ Correrlo una vez al día por cron en el servidor:
 
 `deploy/archivar_data.py` aligera `DATA` sin borrar nada: mueve a `<ruta_base>/archivo_data/<corrida>/`
 los archivos de lo que tiene un CDR aceptado y más de 7 días de emitido. Sin argumentos solo cuenta;
-`--mover` mueve y `--deshacer <corrida>` los devuelve.
+`--mover` mueve y `--deshacer <corrida>` los devuelve. Corre cada madrugada en los dos servidores, con las
+empresas de `empresas.yaml` (hora de Lima 02:45; el cron usa la del servidor):
+
+```
+45 7 * * * cd /home/ubuntu/facturador-api && FACTURADOR_API_EMPRESAS_YAML=/home/ubuntu/config/empresas.yaml nice -n 19 .venv/bin/python deploy/archivar_data.py --mover --dias-facturas 1 --boletas-en-error >> /home/ubuntu/config/archivar_data.log 2>&1
+```

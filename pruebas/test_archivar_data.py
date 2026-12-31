@@ -23,10 +23,11 @@ with sqlite3.connect(e.bd_path) as c:
               "DES_OBSE TEXT, FEC_GENE TEXT, FEC_ENVI TEXT, NUM_TICKET TEXT)")
 
 
-def zip_cdr(codigo):
+def zip_cdr(codigo, fecha="2026-12-31"):
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
-        z.writestr("R.xml", f'<a xmlns:cbc="u"><cbc:ResponseCode>{codigo}</cbc:ResponseCode></a>')
+        z.writestr("R.xml", f'<a xmlns:cbc="u"><cbc:ResponseDate>{fecha}</cbc:ResponseDate>'
+                                f'<cbc:ResponseCode>{codigo}</cbc:ResponseCode></a>')
     return b.getvalue()
 
 
@@ -67,6 +68,8 @@ doc("01", "F001-4", "03", cdr=2282)                         # el CDR es un recha
 doc("01", "F001-5", "06", cdr=0)                            # sigue abierta
 doc("01", "F001-6", "03", cdr=0, fecha="2026-12-24")        # 7 días justos
 doc("01", "F001-7", "03", cdr=0, fecha="2026-11-27")        # lo anterior al 28/11 no se toca
+doc("07", "FC01-2", "03")                                   # su CDR es de otra nota, de años antes
+open(os.path.join(e.rpta_dir, f"R{RUC}-07-FC01-2.zip"), "wb").write(zip_cdr(0, "2025-01-20"))
 doc("RC", "RC-20261210-003", "03", cdr=2282)                # rechazado aunque diga '03'
 doc("RC", "RC-20261210-004", "03", cdr=0)                   # sin registro: su .RDI es la única constancia
 doc("RC", "RC-20261210-005", "03")                          # sin CDR
