@@ -86,6 +86,18 @@ ESPERADO = {("01", "F001-1"), ("01", "F001-2"), ("07", "FC01-1"), ("RC", "RC-202
             ("RC", "RC-20261210-002"), ("03", "B001-1"), ("03", "B001-2")}
 assert set(archivar.elegibles(e, HOY)) == ESPERADO, set(archivar.elegibles(e, HOY)) ^ ESPERADO
 
+# Con las opciones: facturas de hace más de un día y boletas vencidas en error, declaradas o no.
+doc("01", "F001-8", "03", cdr=0, fecha="2026-12-29")
+doc("01", "F001-9", "03", cdr=0, fecha="2026-12-30")        # un día justo
+doc("03", "B001-10", "06", xml=False)                       # vencida, en ningún resumen
+doc("03", "B001-11", "06", fecha="2026-12-26", xml=False)   # en plazo: todavía puede salir
+doc("03", "B001-12", "06", xml=False)                       # su resumen sigue en curso
+doc("RC", "RC-20261210-006", "08")
+registro.guardar(RUC, "RC-20261210-006", None, ["B001-12"])
+assert set(archivar.elegibles(e, HOY)) == ESPERADO, "sin opciones no cambia"
+assert set(archivar.elegibles(e, HOY, 1, True)) == ESPERADO | {
+    ("01", "F001-6"), ("01", "F001-8"), ("03", "B001-8"), ("03", "B001-10")}
+
 # Un resumen rechazado cuyo CDR ya pasó a archivo_frio sigue contando como rechazado.
 doc("RC", "RC-20261209-001", "03", fecha="2026-12-09", cdr=2282, frio=True)
 registro.guardar(RUC, "RC-20261209-001", None, ["B001-9"])
@@ -93,7 +105,7 @@ assert registro.declaracion(e, "B001-9") == ("rechazada", "RC-20261209-001")
 
 # Contar no mueve; mover y deshacer dejan DATA igual, y la bandeja no cambia.
 real = archivar.elegibles
-archivar.elegibles = lambda emp, hoy: real(emp, HOY)
+archivar.elegibles = lambda emp, hoy, *op: real(emp, HOY, *op)
 contenido = lambda: {n: open(os.path.join(e.data_dir, n)).read() for n in os.listdir(e.data_dir)}
 bandeja = lambda: sqlite3.connect(e.bd_path).execute("SELECT * FROM DOCUMENTO").fetchall()
 antes, filas = contenido(), bandeja()

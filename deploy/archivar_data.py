@@ -11,7 +11,12 @@ resumen aceptado y conserva su XML firmado.
 
     python3 deploy/archivar_data.py                    # solo cuenta
     python3 deploy/archivar_data.py --mover
+    python3 deploy/archivar_data.py --dias-facturas 1 --boletas-en-error [--mover]
     python3 deploy/archivar_data.py --deshacer <corrida>
+
+--dias-facturas acorta la espera de facturas y notas (de su DATA nadie lee nada una vez
+aceptadas). --boletas-en-error suma las que quedaron en '06' y ya vencieron: no pueden ir en
+ningún resumen, o ya van en uno aceptado.
 """
 import argparse
 import os
@@ -46,7 +51,7 @@ def _emision(empresa, tipo: str, numero: str) -> date | None:
     return cabecera[0].date() if cabecera else None
 
 
-def elegibles(empresa, hoy: date) -> dict[tuple[str, str], list[str]]:
+def elegibles(empresa, hoy: date, dias_facturas: int = DIAS, boletas_en_error: bool = False) -> dict[tuple[str, str], list[str]]:
     """{(tipo, número): [archivos de DATA]} de lo que se puede mover."""
     if not os.path.exists(empresa.bd_path) or not os.path.isdir(empresa.data_dir):
         return {}
@@ -59,12 +64,16 @@ def elegibles(empresa, hoy: date) -> dict[tuple[str, str], list[str]]:
     with closing(sqlite3.connect(f"file:{empresa.bd_path}?mode=ro", uri=True, timeout=10)) as conexion:
         estados = {(t, n): s for t, n, s in conexion.execute(
             "SELECT TIP_DOCU, NUM_DOCU, IND_SITU FROM DOCUMENTO WHERE NUM_RUC=?", (empresa.ruc,))}
-    en_fecha = {d for d in por_doc if (e := _emision(empresa, *d)) and DESDE <= e < hoy - timedelta(days=DIAS)}
+    dias = {"01": dias_facturas, "07": dias_facturas, "08": dias_facturas}
+    en_fecha = {d for d in por_doc
+                if (e := _emision(empresa, *d)) and DESDE <= e < hoy - timedelta(days=dias.get(d[0], DIAS))}
     declaradas = registro_resumenes.declaraciones(empresa, [n for t, n in en_fecha if t == "03"])
 
     def vale(tipo: str, numero: str) -> bool:
         if tipo == "03":
             situacion, rc = declaradas.get(numero, (None, ""))
+            if boletas_en_error and estados.get((tipo, numero)) == "06" and situacion != registro_resumenes.EN_PROCESO:
+                return True
             # '01' y '02' esperan un envío: nunca se tocan.
             return (situacion == registro_resumenes.ACEPTADA and estados.get((tipo, numero)) not in ("01", "02")
                     and _cdr_ok(empresa, "RC", rc)
@@ -98,7 +107,11 @@ def main(argv: list[str] | None = None) -> None:
     grupo = p.add_mutually_exclusive_group()
     grupo.add_argument("--mover", action="store_true")
     grupo.add_argument("--deshacer", metavar="CORRIDA")
+    p.add_argument("--dias-facturas", type=int, default=DIAS)
+    p.add_argument("--boletas-en-error", action="store_true")
     args = p.parse_args(argv)
+    if args.dias_facturas < 1:
+        p.error("--dias-facturas: mínimo 1")
     if args.deshacer and os.path.basename(args.deshacer) != args.deshacer:
         p.error("CORRIDA es solo el nombre de la carpeta")
     ahora = datetime.now(timezone(timedelta(hours=-5)))  # hora de Lima
@@ -110,7 +123,7 @@ def main(argv: list[str] | None = None) -> None:
             n = mover(carpeta, empresa.data_dir, sorted(os.listdir(carpeta))) if os.path.isdir(carpeta) else 0
             print(f"{empresa.ruc} {empresa.nombre}: {n} archivos devueltos a DATA")
             continue
-        docs = elegibles(empresa, ahora.date())
+        docs = elegibles(empresa, ahora.date(), args.dias_facturas, args.boletas_en_error)
         nombres = [n for lista in docs.values() for n in lista]
         total = len(os.listdir(empresa.data_dir)) if os.path.isdir(empresa.data_dir) else 0
         detalle = ", ".join(f"{t}: {n}" for t, n in sorted(Counter(t for t, _ in docs).items()))
