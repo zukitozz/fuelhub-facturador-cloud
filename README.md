@@ -252,9 +252,8 @@ Dos campos, en texto plano (no base64), con el mismo nombre en el `GET` y en el 
   consuma**, porque entonces su fila sale de la bandeja de SFS y el `GET` da 404:
   conviene pedirlo en el propio `POST` (`?incluir=xml`).
 - **Hasta cuándo están:** el `xml` queda en `FIRMA/` y el mantenimiento diario no lo
-  toca. El `cdr` sale del `GET` a los 7 días de aceptado (lo archiva
-  `deploy/mantenimiento_diario.py`, ver más abajo). Quien archive el CDR debe pedirlo
-  dentro de ese plazo.
+  toca. El `cdr` se archiva a los 7 días de aceptado (`deploy/mantenimiento_diario.py`,
+  ver más abajo) y se sigue sirviendo desde ahí, salvo que se pida borrar lo archivado.
 
 ## Reintentar un comprobante fallido
 
@@ -476,18 +475,18 @@ en disco; de ser así, se agrega.
 
 ## Mantenimiento diario de disco
 
-`deploy/mantenimiento_diario.py` archiva y después borra en serio los archivos
-de factura/nota/resumen ya cerrados (`DATA/` + el `.zip` del CDR en `RPTA/`) —
-la boleta no necesita esto porque ya se limpia sola al entrar a un resumen (ver
-`app/resumenes.py`). Sin este mantenimiento, con volumen alto (del orden de 10
-mil comprobantes/mes por empresa) `DATA/` crece sin límite.
+`deploy/mantenimiento_diario.py` archiva los archivos de factura/nota/resumen ya
+cerrados (`DATA/` + el `.zip` del CDR en `RPTA/`) — la boleta no necesita esto porque ya
+se limpia sola al entrar a un resumen (ver `app/resumenes.py`). Sin este mantenimiento,
+con volumen alto (del orden de 10 mil comprobantes/mes por empresa) esas carpetas crecen
+sin límite y SFS las recorre enteras.
 
-Dos pasos, contados en días desde que SUNAT aceptó cada documento:
-1. A los **7 días**: empaqueta esos archivos en un `.tar.gz` dentro de
-   `<ruta_base>/archivo_frio/` (local, sin subir a ningún lado — quien emite
-   los comprobantes ya los guarda en su propia base) y borra los originales.
-2. A los **8 días más** en `archivo_frio/` (≈15 días desde el cierre), borra el
-   `.tar.gz` definitivamente.
+A los **7 días** desde que SUNAT cerró cada documento, empaqueta sus archivos en un
+`.tar.gz` dentro de `<ruta_base>/archivo_frio/` (local, sin subir a ningún lado) y saca los
+originales. **No borra nada**: puede ser la única copia del CDR (nadie más guarda el de un
+resumen o el de una nota de boleta), y la API lo sigue sirviendo desde ahí. Para borrar lo
+archivado de facturas y notas hay que pedirlo con `FACTURADOR_API_DIAS_BORRAR_FRIO=<días>`;
+lo de un resumen no se borra nunca.
 
 Las facturas y notas **aceptadas** con más de 30 días (`FACTURADOR_API_DIAS_HISTORICO`),
 cuyos archivos ya pasaron a frío, salen de `DOCUMENTO` y pasan a `bd/BDHistorico.db`
@@ -496,11 +495,12 @@ cuyos archivos ya pasaron a frío, salen de `DOCUMENTO` y pasan a `bd/BDHistoric
 vuelve a mandar uno, no se reenvía a SUNAT. Errores, rechazos, anulados, boletas y RC no se
 mueven nunca. También crea el índice `(NUM_RUC, IND_SITU, TIP_DOCU)` en `DOCUMENTO`. Para
 ver cuánto movería sin tocar nada: `python3 deploy/mantenimiento_diario.py --simular-historico`.
-Correrlo una vez al día por cron en el servidor:
+Correrlo una vez al día por cron en los dos servidores, después de `archivar_data.py`
+(hora de Lima 03:10; el cron usa la del servidor):
 
 ```bash
 # crontab -e (usuario ubuntu)
-0 3 * * * cd /home/ubuntu/facturador-api && .venv/bin/python3 deploy/mantenimiento_diario.py >> /home/ubuntu/config/mantenimiento.log 2>&1
+10 8 * * * cd /home/ubuntu/facturador-api && FACTURADOR_API_EMPRESAS_YAML=/home/ubuntu/config/empresas.yaml nice -n 19 .venv/bin/python deploy/mantenimiento_diario.py >> /home/ubuntu/config/mantenimiento.log 2>&1
 ```
 
 `deploy/archivar_data.py` aligera `DATA` sin borrar nada: mueve a `<ruta_base>/archivo_data/<corrida>/`

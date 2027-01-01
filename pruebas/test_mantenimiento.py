@@ -3,7 +3,7 @@ Pruebas de humo de deploy/mantenimiento_diario.py. Se simulan los dos umbrales
 de antigüedad retrocediendo el mtime de los archivos con os.utime (no se espera
 días reales) — eso es lo único que el script mira para decidir, así que alcanza
 para probar las dos fases de punta a punta: DATA+CDR -> archivo_frio/ -> borrado
-definitivo, dejando la fila de DOCUMENTO intacta mientras no toque pasarla al histórico
+definitivo (solo si se pide), dejando la fila de DOCUMENTO intacta mientras no toque pasarla al histórico
 (paso 5, ver app/historico.py).
 """
 import os, sys, sqlite3, zipfile, tempfile, time
@@ -82,12 +82,31 @@ mantenimiento.procesar_empresa(empresa)
 print("3. Recién archivado -> sigue en frío:", os.listdir(frio_dir))
 assert os.path.exists(tar_path), "no debió borrarse antes del segundo umbral"
 
-# 4) El .tar.gz lleva 9 días en frío (pasó el umbral de 8): debe borrarse del todo.
-hace_9_dias = time.time() - 9 * mantenimiento._SEG_POR_DIA
-os.utime(tar_path, (hace_9_dias, hace_9_dias))
+# Si el CDR vuelve a aparecer, lo ya archivado no se pisa.
+antes = open(tar_path, "rb").read()
+with zipfile.ZipFile(cdr_path, "w") as z:
+    z.writestr("otro.xml", "<ApplicationResponse>OTRO</ApplicationResponse>")
+os.utime(cdr_path, (hace_8_dias, hace_8_dias))
 mantenimiento.procesar_empresa(empresa)
-print("4. Tras 9 días en frío -> archivo_frio:", os.listdir(frio_dir))
-assert os.listdir(frio_dir) == [], "el .tar.gz debió borrarse definitivamente"
+assert open(tar_path, "rb").read() == antes and os.path.exists(cdr_path)
+os.remove(cdr_path)
+
+# 4) Por defecto no se borra, por viejo que sea: puede ser la única copia del CDR.
+assert mantenimiento.DIAS_HASTA_BORRAR == 0
+hace_90_dias = time.time() - 90 * mantenimiento._SEG_POR_DIA
+rc_path = os.path.join(frio_dir, f"{RUC}-RC-20261001-001.tar.gz")
+open(rc_path, "w").close()
+for ruta in (tar_path, rc_path):
+    os.utime(ruta, (hace_90_dias, hace_90_dias))
+mantenimiento.procesar_empresa(empresa)
+print("4. Tras 90 días en frío -> archivo_frio:", sorted(os.listdir(frio_dir)))
+assert os.path.exists(tar_path) and os.path.exists(rc_path), "sin pedirlo no debe borrar nada"
+
+# Pidiéndolo, se borra el de la factura y nunca el del resumen.
+mantenimiento.DIAS_HASTA_BORRAR = 8
+mantenimiento.procesar_empresa(empresa)
+assert os.listdir(frio_dir) == [os.path.basename(rc_path)], os.listdir(frio_dir)
+mantenimiento.DIAS_HASTA_BORRAR = 0
 
 # La fila sigue intacta incluso después del borrado definitivo.
 with sqlite3.connect(bd_path) as conn:

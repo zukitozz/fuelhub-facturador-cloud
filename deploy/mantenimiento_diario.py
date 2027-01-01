@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Mantenimiento diario de disco: archiva y, después, borra en serio los archivos
-de los comprobantes individuales (factura, nota, resumen) que SUNAT ya cerró.
+Mantenimiento diario de disco: archiva los archivos de los comprobantes individuales
+(factura, nota, resumen) que SUNAT ya cerró. Por defecto no borra nada.
 
 Por qué hace falta: a diferencia de la boleta, que se borra sola de DATA/ y de
 DOCUMENTO en el momento en que entra a un resumen (ver app/resumenes.py),
@@ -10,17 +10,14 @@ factura/nota/el propio RC nunca se limpian solos — sus archivos en DATA/ y el
 no importa; con del orden de 10 mil comprobantes/mes por empresa, en pocos
 meses eso son cientos de miles de archivos sueltos.
 
-No sube nada a almacenamiento externo (ni S3 ni Lightsail Bucket): quien emite
-los comprobantes ya los guarda en su propia base — acá alcanza con un colchón
-local corto antes de borrar en serio, para absorber el caso de necesitar
-revisar algo reciente sin tener que ir a buscarlo a otro lado.
+A los DIAS_HASTA_FRIO días desde que SUNAT lo cerró (mtime del .zip del CDR) empaqueta
+los archivos de DATA + el CDR en un .tar.gz dentro de <ruta_base>/archivo_frio/, que es
+local, y saca los originales de las carpetas de SFS. El CDR se sigue sirviendo desde ahí.
 
-Dos fases, cada umbral contado en días desde que SUNAT aceptó el documento
-(se usa el mtime del .zip del CDR como fecha de cierre, no la de emisión):
-  1) A los DIAS_HASTA_FRIO días: empaqueta los archivos de DATA + el CDR en un
-     .tar.gz dentro de <ruta_base>/archivo_frio/, y borra los originales.
-  2) A los DIAS_HASTA_BORRAR días de estar en archivo_frio/ (≈15 desde que
-     cerró, con los valores por defecto), borra el .tar.gz definitivamente.
+Ese .tar.gz puede ser la única copia del CDR: los de los resúmenes y las notas de boleta
+no se guardan en ningún otro lado, y sin el CDR un resumen rechazado pasa por aceptado
+(ver registro_resumenes._situacion_rc). Por eso solo se borra si se pide, con
+FACTURADOR_API_DIAS_BORRAR_FRIO=<días en archivo_frio/>, y nunca el de un resumen.
 
 Fila en DOCUMENTO (cambio aprobado por Jorge el 2026-11-28): las facturas y notas
 aceptadas con más de DIAS_HASTA_HISTORICO días se pasan a BDHistorico.db, al lado de
@@ -56,7 +53,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 DIAS_HASTA_FRIO = 7
-DIAS_HASTA_BORRAR = 8  # contados desde que entra a archivo_frio/, no desde el cierre
+# Contados desde que entra a archivo_frio/, no desde el cierre. 0: no se borra nunca.
+DIAS_HASTA_BORRAR = int(os.getenv("FACTURADOR_API_DIAS_BORRAR_FRIO", "0"))
 DIAS_HASTA_HISTORICO = int(os.getenv("FACTURADOR_API_DIAS_HISTORICO", historico.DIAS_POR_DEFECTO))
 
 # La boleta no entra acá: ya se borra sola al consumirse en un resumen (ver
@@ -100,6 +98,9 @@ def _mover_a_frio(empresa, ruc: str, tipo: str, numero: str, ruta_cdr: str) -> N
     frio_dir = os.path.join(empresa.ruta_base, "archivo_frio")
     os.makedirs(frio_dir, exist_ok=True)
     destino = os.path.join(frio_dir, f"{ruc}-{tipo}-{numero}.tar.gz")
+    if os.path.exists(destino):
+        logger.warning("%s-%s ya estaba en frío: se queda donde está", tipo, numero)
+        return
     with tarfile.open(destino + ".tmp", "w:gz") as tar:
         for archivo in archivos:
             tar.add(archivo, arcname=os.path.basename(archivo))
@@ -132,7 +133,9 @@ def procesar_empresa(empresa) -> None:
             logger.exception("No se pudo archivar %s-%s a frío", tipo, numero)
 
     frio_dir = os.path.join(empresa.ruta_base, "archivo_frio")
-    for ruta in glob.glob(os.path.join(frio_dir, "*.tar.gz")):
+    for ruta in glob.glob(os.path.join(frio_dir, "*.tar.gz")) if DIAS_HASTA_BORRAR > 0 else []:
+        if os.path.basename(ruta).startswith(f"{empresa.ruc}-RC-"):
+            continue
         edad_dias = (ahora - os.path.getmtime(ruta)) / _SEG_POR_DIA
         if edad_dias < DIAS_HASTA_BORRAR:
             continue
