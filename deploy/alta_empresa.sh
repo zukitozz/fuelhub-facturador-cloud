@@ -88,6 +88,8 @@ mkdir -p "${RUTA_BASE}/bd"
 
 echo "== 2/9: Copiando plantillas VALI (genéricas, no tienen nada de otra empresa) =="
 cp -r "${VALI_ORIGEN}/." "${RUTA_BASE}/sunat_archivos/sfs/VALI/"
+# Sin la tasa del IGV, SUNAT rechaza todos los resúmenes de boletas desde el 1/1/2027 (2992).
+python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/plantilla_resumen.py" "${RUTA_BASE}/sunat_archivos/sfs/VALI"
 
 echo "== 3/9: Copiando certificado =="
 NOMBRE_CERT="certificado.p12"
